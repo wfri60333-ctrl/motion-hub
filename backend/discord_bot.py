@@ -302,7 +302,12 @@ async def _sync_commands():
         return
     _SYNCED = True
     try:
-        keep = {"say", "reply", "fakeip", "dm", "dmreply", "dmlist", "inbox", "chaos", "ping", "fakescreenshot"}
+        keep = {
+            "say", "reply", "fakeip", "dm", "dmreply", "dmlist", "inbox", "chaos", "ping", "fakescreenshot",
+            "eightball", "roast", "rate", "ship", "coinflip", "rps", "joke", "compliment", "wyr", "fortune",
+            "fakeban", "fakekick", "fakehack", "ghostping", "flood", "fakenuke", "fakemute", "fakeannounce", "glitch", "spoof",
+            "choose", "mock", "reverse", "emojify", "password", "stamp", "pfp", "userid", "quickpoll", "remindme",
+        }
         for cmd in list(tree.get_commands()):
             if cmd.name.lower() not in keep:
                 tree.remove_command(cmd.name, type=getattr(cmd, "type", discord.AppCommandType.chat_input))
@@ -3791,6 +3796,441 @@ async def on_message(message: discord.Message):
     except Exception as exc:
         _log(f"[inbox] {exc}")
 
+
+
+# ============= EXTRA COMMANDS =============
+_EIGHT = (
+    "Yes.", "No.", "Ask again later.", "It is certain.", "Don't count on it.",
+    "Signs point to yes.", "My reply is no.", "Without a doubt.", "Very doubtful.",
+    "Yes, definitely.", "Better not tell you now.", "Outlook good.", "Concentrate and ask again.",
+    "You may rely on it.", "Outlook not so good.",
+)
+_ROASTS = (
+    "Your secrets are safe with me. I never even listen when you tell me them.",
+    "You have something on your chin. No, the third one down.",
+    "If I wanted to kill myself I'd climb your ego and jump to your IQ.",
+    "You bring everyone so much joy. When you leave the room.",
+    "I'd agree with you but then we'd both be wrong.",
+    "You are the reason the gene pool needs a lifeguard.",
+    "Somewhere a village is missing its idiot.",
+    "I would roast you but my mom said I am not allowed to burn trash.",
+    "You have the perfect face for radio.",
+    "I am not saying you are stupid. I am just saying you have bad luck thinking.",
+    "You look like you peaked in a tutorial.",
+    "Even your mirror asks for a different angle.",
+    "You type like autocorrect gave up.",
+    "I bet your password is the word password.",
+    "You have main character energy. The one who dies in the first scene.",
+)
+_COMPLIMENTS = (
+    "You make rooms feel easier to be in.",
+    "Your timing is better than you think.",
+    "People remember how you made them feel, and you do that well.",
+    "You are sharper than you give yourself credit for.",
+    "You have a good eye. It shows.",
+    "You are the kind of person people text when it actually matters.",
+    "You wear confidence better than most people wear clothes.",
+    "Your laugh does more work than most speeches.",
+    "You are hard to forget, in a good way.",
+    "You make ordinary stuff feel like a plan.",
+)
+_JOKES = (
+    "I told my computer I needed a break. It said no problem, it crashes all the time.",
+    "Why do programmers prefer dark mode? Because light attracts bugs.",
+    "I asked the dog what is two minus two. He said nothing.",
+    "Parallel lines have so much in common. It is a shame they will never meet.",
+    "I used to hate facial hair, but then it grew on me.",
+    "Why did the scarecrow win an award? He was outstanding in his field.",
+    "I have a joke about construction, but I am still working on it.",
+    "Why don't eggs tell jokes? They would crack each other up.",
+    "I am reading a book about anti-gravity. It is impossible to put down.",
+    "Why did the math book look sad? It had too many problems.",
+)
+_WYRS = (
+    ("Know every language", "Play every instrument"),
+    ("Never use a phone again", "Never use a computer again"),
+    ("Always be 10 minutes late", "Always be 2 hours early"),
+    ("Have no internet for a year", "Have no music for a year"),
+    ("Live without AC", "Live without heat"),
+    ("Only whisper", "Only yell"),
+    ("Be famous and broke", "Be rich and unknown"),
+    ("Replay one day forever", "Skip the next year"),
+    ("Never lose", "Never win"),
+    ("Talk to animals", "Talk to the past version of you"),
+)
+_FORTUNES = (
+    "A small risk today saves you a bigger one later.",
+    "Someone you have not talked to is about to be useful.",
+    "Stop rewriting the plan. Send it.",
+    "The thing you are avoiding is shorter than you think.",
+    "Do the boring part first. The rest gets easy.",
+    "You are closer than the last time you checked.",
+    "Leave one thing unfinished on purpose. Finish the one that matters.",
+    "A quiet hour tonight pays you back tomorrow.",
+    "Say the short version. They already know the long one.",
+    "Check the detail everyone else skipped.",
+)
+
+
+def _who(user: discord.abc.User) -> str:
+    return " ".join(str(getattr(user, "display_name", None) or user).split()) or str(user)
+
+
+def _pick_channel(interaction: discord.Interaction):
+    raw = _opt(interaction, "channel") or interaction.channel_id
+    digits = _re.sub(r"\D", "", str(raw or ""))
+    return int(digits) if digits else interaction.channel_id
+
+
+async def _preview(interaction: discord.Interaction, text: str, times: int = 1):
+    body = (text or "").replace("\\n", "\n").strip()
+    if not body:
+        await interaction.response.send_message("Type something.", ephemeral=True)
+        return
+    if interaction.response.is_done():
+        send = interaction.followup.send
+    else:
+        await interaction.response.defer(ephemeral=True)
+        send = interaction.followup.send
+    view = SaySend(body[:2000], None, None, _pick_channel(interaction), times)
+    view.owner_id = interaction.user.id
+    view.token = interaction.token
+    payload = {"content": body[:2000], "view": view, "ephemeral": True}
+    if times > 1:
+        payload["embed"] = discord.Embed(
+            description=f"Posts this {times} times. Only you can see this. Press Start. Stop cancels.",
+            color=0xED4245,
+        )
+    await send(**payload)
+
+
+def _hack_log(name: str) -> str:
+    ip = ".".join(str(_random.randint(11, 220)) for _ in range(4))
+    port = _random.choice((22, 80, 443, 3389, 8080))
+    mac = ":".join(f"{_random.randint(0, 255):02x}" for _ in range(6))
+    lines = [
+        f"target {name}",
+        f"resolving {ip}:{port}",
+        f"mac {mac}",
+        "handshake ok",
+        f"session {_random.randint(100000, 999999)}",
+        "pulling profile",
+        "token cache miss",
+        "dumping sessions",
+        "writing report",
+        "done",
+    ]
+    return "```\n" + "\n".join(lines) + "\n```"
+
+
+def _nuke_log() -> str:
+    names = ["general", "chat", "memes", "media", "staff", "bots", "commands", "vc", "spoilers", "off-topic"]
+    picked = _random.sample(names, 6)
+    lines = ["**Nuke complete**", ""]
+    for name in picked:
+        lines.append(f"Deleted #{name}")
+    lines.append(f"Banned {_random.randint(20, 240)} members")
+    lines.append(f"Roles removed {_random.randint(4, 30)}")
+    lines.append("Audit log cleared")
+    return "\n".join(lines)
+
+
+def _glitch_text() -> str:
+    base = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    marks = [chr(code) for code in range(0x0300, 0x036F)]
+    chunks = []
+    while sum(len(part) for part in chunks) < 1600:
+        char = _random.choice(base)
+        chunks.append(char + "".join(_random.choice(marks) for _ in range(_random.randint(2, 6))))
+        if _random.random() < 0.06:
+            chunks.append("\n")
+    return _clip("".join(chunks))
+
+
+def _mock_text(text: str) -> str:
+    out = []
+    upper = False
+    for char in text:
+        if char.isalpha():
+            out.append(char.upper() if upper else char.lower())
+            upper = not upper
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _emoji_text(text: str) -> str:
+    parts = []
+    for char in text.lower():
+        if "a" <= char <= "z":
+            parts.append(chr(0x1F1E6 + ord(char) - 97))
+        elif char == " ":
+            parts.append("  ")
+        else:
+            parts.append(char)
+    return " ".join(parts) if parts else text
+
+
+@tree.command(name="eightball", description="Ask a yes or no question. Only you see the answer.")
+@app_commands.describe(question="The question.")
+async def eightball_cmd(interaction: discord.Interaction, question: str):
+    embed = discord.Embed(title="8 ball", description=_random.choice(_EIGHT), color=0x5865F2)
+    embed.add_field(name="Question", value=question[:1024])
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@tree.command(name="roast", description="Get a roast for someone. Only you see it.")
+@app_commands.describe(user="The person to roast.")
+async def roast_cmd(interaction: discord.Interaction, user: discord.User):
+    embed = discord.Embed(description=f"**{_who(user)}**\n{_random.choice(_ROASTS)}", color=0xED4245)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@tree.command(name="rate", description="Rate anything from 0 to 100. Only you see it.")
+@app_commands.describe(thing="What to rate.")
+async def rate_cmd(interaction: discord.Interaction, thing: str):
+    score = sum(ord(char) for char in thing.lower()) % 101
+    embed = discord.Embed(title=f"{score}/100", description=thing[:1000], color=0xFEE75C)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@tree.command(name="ship", description="See how well two people match. Only you see it.")
+@app_commands.describe(first="The first person.", second="The second person.")
+async def ship_cmd(interaction: discord.Interaction, first: discord.User, second: discord.User):
+    score = (first.id + second.id) % 101
+    bar = "█" * (score // 10) + "░" * (10 - score // 10)
+    embed = discord.Embed(title=f"{score}%", description=f"{_who(first)} + {_who(second)}\n{bar}", color=0xEB459E)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@tree.command(name="coinflip", description="Flip a coin. Only you see it.")
+async def coinflip_cmd(interaction: discord.Interaction):
+    await interaction.response.send_message(_random.choice(("Heads", "Tails")), ephemeral=True)
+
+
+@tree.command(name="rps", description="Play rock, paper, scissors against the bot. Only you see it.")
+@app_commands.describe(move="Your move.")
+@app_commands.choices(move=[
+    app_commands.Choice(name="Rock", value="rock"),
+    app_commands.Choice(name="Paper", value="paper"),
+    app_commands.Choice(name="Scissors", value="scissors"),
+])
+async def rps_cmd(interaction: discord.Interaction, move: str):
+    bot = _random.choice(("rock", "paper", "scissors"))
+    beats = {"rock": "scissors", "paper": "rock", "scissors": "paper"}
+    if move == bot:
+        result = "Tie."
+    elif beats[move] == bot:
+        result = "You win."
+    else:
+        result = "You lose."
+    await interaction.response.send_message(f"You: {move}\nBot: {bot}\n{result}", ephemeral=True)
+
+
+@tree.command(name="joke", description="Get a joke. Only you see it.")
+async def joke_cmd(interaction: discord.Interaction):
+    await interaction.response.send_message(_random.choice(_JOKES), ephemeral=True)
+
+
+@tree.command(name="compliment", description="Get a compliment for someone. Only you see it.")
+@app_commands.describe(user="The person.")
+async def compliment_cmd(interaction: discord.Interaction, user: discord.User):
+    embed = discord.Embed(description=f"**{_who(user)}**\n{_random.choice(_COMPLIMENTS)}", color=0x57F287)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@tree.command(name="wyr", description="Would you rather. Only you see it.")
+async def wyr_cmd(interaction: discord.Interaction):
+    left, right = _random.choice(_WYRS)
+    embed = discord.Embed(title="Would you rather", description=f"**A.** {left}\n**B.** {right}", color=0x5865F2)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@tree.command(name="fortune", description="Get a short fortune. Only you see it.")
+async def fortune_cmd(interaction: discord.Interaction):
+    await interaction.response.send_message(_random.choice(_FORTUNES), ephemeral=True)
+
+
+@tree.command(name="fakeban", description="Preview a ban message. Only you see it until you press Send.")
+@app_commands.describe(user="The person it looks like got banned.", reason="The reason shown on the message.")
+async def fakeban_cmd(interaction: discord.Interaction, user: discord.User, reason: str):
+    text = f"**{_who(user)} was banned.**\nReason: {reason.strip()[:300]}"
+    await _preview(interaction, text)
+
+
+@tree.command(name="fakekick", description="Preview a kick message. Only you see it until you press Send.")
+@app_commands.describe(user="The person it looks like got kicked.", reason="The reason shown on the message.")
+async def fakekick_cmd(interaction: discord.Interaction, user: discord.User, reason: str):
+    text = f"**{_who(user)} was kicked.**\nReason: {reason.strip()[:300]}"
+    await _preview(interaction, text)
+
+
+@tree.command(name="fakehack", description="Preview a fake hack log for someone. Only you see it until you press Send.")
+@app_commands.describe(user="The person the log is about.")
+async def fakehack_cmd(interaction: discord.Interaction, user: discord.User):
+    await _preview(interaction, _hack_log(_who(user)))
+
+
+@tree.command(name="ghostping", description="Ping someone, then delete it. They get the ping. The message does not stay.")
+@app_commands.describe(user="The person to ping.")
+async def ghostping_cmd(interaction: discord.Interaction, user: discord.User):
+    if user.id == interaction.client.user.id:
+        await interaction.response.send_message("Pick someone else.", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        user.mention,
+        allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+    )
+    await asyncio.sleep(0.4)
+    try:
+        await interaction.delete_original_response()
+    except Exception as exc:
+        _log(f"[ghostping] {exc}")
+    await interaction.followup.send("Ghost ping sent. Only you can see this.", ephemeral=True)
+
+
+@tree.command(name="flood", description="Preview your text, then post it more than once. Press Start to send. Stop cancels.")
+@app_commands.describe(message="The text to repeat.", amount="How many times. From 2 to 10.")
+async def flood_cmd(
+    interaction: discord.Interaction,
+    message: str,
+    amount: app_commands.Range[int, 2, 10],
+):
+    await _preview(interaction, message, int(amount))
+
+
+@tree.command(name="fakenuke", description="Preview a fake wipe log. Nothing is deleted. Only you see it until you press Send.")
+async def fakenuke_cmd(interaction: discord.Interaction):
+    await _preview(interaction, _nuke_log())
+
+
+@tree.command(name="fakemute", description="Preview a timeout message. Only you see it until you press Send.")
+@app_commands.describe(user="The person it looks like got timed out.", length="How long it says. Example: 10 minutes.")
+async def fakemute_cmd(interaction: discord.Interaction, user: discord.User, length: str):
+    text = f"**{_who(user)} was timed out.**\nLength: {length.strip()[:100]}"
+    await _preview(interaction, text)
+
+
+@tree.command(name="fakeannounce", description="Preview an announcement. Only you see it until you press Send.")
+@app_commands.describe(title="The title.", message="The announcement.")
+async def fakeannounce_cmd(interaction: discord.Interaction, title: str, message: str):
+    text = f"**{title.strip()[:120]}**\n{message.strip()[:1800]}"
+    await _preview(interaction, text)
+
+
+@tree.command(name="glitch", description="Preview a long glitch message. Only you see it until you press Send.")
+async def glitch_cmd(interaction: discord.Interaction):
+    await _preview(interaction, _glitch_text())
+
+
+@tree.command(name="spoof", description="Preview text that looks like a system note. Only you see it until you press Send.")
+@app_commands.describe(message="The note.")
+async def spoof_cmd(interaction: discord.Interaction, message: str):
+    await _preview(interaction, f"System\n{message.strip()[:1900]}")
+
+
+@tree.command(name="choose", description="Pick one option. Separate them with commas. Only you see it.")
+@app_commands.describe(options="The choices, separated by commas.")
+async def choose_cmd(interaction: discord.Interaction, options: str):
+    items = [part.strip() for part in options.split(",") if part.strip()]
+    if len(items) < 2:
+        await interaction.response.send_message("Give at least two choices, separated by commas.", ephemeral=True)
+        return
+    await interaction.response.send_message(_random.choice(items)[:2000], ephemeral=True)
+
+
+@tree.command(name="mock", description="Preview mocking text. Only you see it until you press Send.")
+@app_commands.describe(message="The text to mock.")
+async def mock_cmd(interaction: discord.Interaction, message: str):
+    await _preview(interaction, _mock_text(message)[:2000])
+
+
+@tree.command(name="reverse", description="Preview the text backwards. Only you see it until you press Send.")
+@app_commands.describe(message="The text.")
+async def reverse_cmd(interaction: discord.Interaction, message: str):
+    await _preview(interaction, message.strip()[::-1][:2000])
+
+
+@tree.command(name="emojify", description="Preview text as letter emojis. Only you see it until you press Send.")
+@app_commands.describe(message="The text. Letters become emojis.")
+async def emojify_cmd(interaction: discord.Interaction, message: str):
+    await _preview(interaction, _emoji_text(message)[:2000])
+
+
+@tree.command(name="password", description="Make a random password. Only you see it.")
+@app_commands.describe(length="How many characters. From 8 to 64. Leave empty for 20.")
+async def password_cmd(interaction: discord.Interaction, length: Optional[app_commands.Range[int, 8, 64]] = None):
+    import secrets
+    import string
+    size = int(length or 20)
+    alphabet = string.ascii_letters + string.digits
+    await interaction.response.send_message(f"`{''.join(secrets.choice(alphabet) for _ in range(size))}`", ephemeral=True)
+
+
+@tree.command(name="stamp", description="Copy Discord time tags for right now. Only you see them.")
+async def stamp_cmd(interaction: discord.Interaction):
+    unix = int(datetime.now(timezone.utc).timestamp())
+    lines = [
+        f"Short time: `<t:{unix}:t>`",
+        f"Long time: `<t:{unix}:T>`",
+        f"Short date: `<t:{unix}:d>`",
+        f"Long date: `<t:{unix}:D>`",
+        f"Date and time: `<t:{unix}:f>`",
+        f"Relative: `<t:{unix}:R>`",
+    ]
+    await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+
+@tree.command(name="pfp", description="Show someone's profile picture. Only you see it.")
+@app_commands.describe(user="The person.")
+async def pfp_cmd(interaction: discord.Interaction, user: discord.User):
+    embed = discord.Embed(title=_who(user), color=0x5865F2)
+    embed.set_image(url=user.display_avatar.replace(size=512).url)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@tree.command(name="userid", description="Copy someone's user ID. Only you see it.")
+@app_commands.describe(user="The person. Leave empty to use yourself.")
+async def userid_cmd(interaction: discord.Interaction, user: Optional[discord.User] = None):
+    person = user or interaction.user
+    await interaction.response.send_message(f"{_who(person)}\n`{person.id}`", ephemeral=True)
+
+
+@tree.command(name="quickpoll", description="Preview a yes or no poll. Only you see it until you press Send.")
+@app_commands.describe(question="The question.")
+async def quickpoll_cmd(interaction: discord.Interaction, question: str):
+    text = f"**Poll**\n{question.strip()[:500]}\n\nReply with yes or no."
+    await _preview(interaction, text)
+
+
+_REMINDERS = set()
+
+
+@tree.command(name="remindme", description="DM you later. Use 10m, 2h, or 1d. Max is 1 day.")
+@app_commands.describe(when="How long to wait. Example: 10m, 2h, 1d.", message="What to remind you about.")
+async def remindme_cmd(interaction: discord.Interaction, when: str, message: str):
+    match = _re.fullmatch(r"\s*(\d+)\s*([smhd])\s*", when.lower())
+    if not match:
+        await interaction.response.send_message("Use a time like 10m, 2h, or 1d.", ephemeral=True)
+        return
+    seconds = int(match.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2)]
+    if seconds < 30 or seconds > 86400:
+        await interaction.response.send_message("Pick a time from 30 seconds to 1 day.", ephemeral=True)
+        return
+    note = message.strip()[:500]
+    user = interaction.user
+
+    async def _later():
+        try:
+            await asyncio.sleep(seconds)
+            await user.send(f"Reminder: {note}")
+        except Exception as exc:
+            _log(f"[remind] {exc}")
+
+    task = asyncio.create_task(_later())
+    _REMINDERS.add(task)
+    task.add_done_callback(_REMINDERS.discard)
+    await interaction.response.send_message(f"I will DM you in {when.strip()}.", ephemeral=True)
 
 
 # ============= HEARTBEAT =============
