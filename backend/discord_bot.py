@@ -302,15 +302,6 @@ async def _sync_commands():
         return
     _SYNCED = True
     try:
-        keep = {
-            "say", "reply", "fakeip", "dm", "dmreply", "dmlist", "inbox", "chaos", "ping", "fakescreenshot",
-            "eightball", "roast", "rate", "ship", "coinflip", "rps", "joke", "compliment", "wyr", "fortune",
-            "fakeban", "fakekick", "fakehack", "ghostping", "flood", "fakenuke", "fakemute", "fakeannounce", "glitch", "spoof",
-            "choose", "mock", "reverse", "emojify", "password", "stamp", "pfp", "userid", "quickpoll", "remindme",
-        }
-        for cmd in list(tree.get_commands()):
-            if cmd.name.lower() not in keep:
-                tree.remove_command(cmd.name, type=getattr(cmd, "type", discord.AppCommandType.chat_input))
         synced = await tree.sync()
         _log(f"[sync] {len(synced)} commands")
     except Exception as exc:
@@ -3971,12 +3962,6 @@ def _emoji_text(text: str) -> str:
     return " ".join(parts) if parts else text
 
 
-_BASE_COMMANDS = {"say", "reply", "fakeip", "dm", "dmreply", "dmlist", "inbox", "chaos", "ping", "fakescreenshot"}
-for _old in list(tree.get_commands()):
-    if _old.name.lower() not in _BASE_COMMANDS:
-        tree.remove_command(_old.name, type=getattr(_old, "type", discord.AppCommandType.chat_input))
-
-
 @tree.command(name="eightball", description="Ask a yes or no question. Only you see the answer.")
 @app_commands.describe(question="The question.")
 async def eightball_cmd(interaction: discord.Interaction, question: str):
@@ -4185,58 +4170,6 @@ async def stamp_cmd(interaction: discord.Interaction):
         f"Relative: `<t:{unix}:R>`",
     ]
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
-
-
-@tree.command(name="pfp", description="Show someone's profile picture. Only you see it.")
-@app_commands.describe(user="The person.")
-async def pfp_cmd(interaction: discord.Interaction, user: discord.User):
-    embed = discord.Embed(title=_who(user), color=0x5865F2)
-    embed.set_image(url=user.display_avatar.replace(size=512).url)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
-
-
-@tree.command(name="userid", description="Copy someone's user ID. Only you see it.")
-@app_commands.describe(user="The person. Leave empty to use yourself.")
-async def userid_cmd(interaction: discord.Interaction, user: Optional[discord.User] = None):
-    person = user or interaction.user
-    await interaction.response.send_message(f"{_who(person)}\n`{person.id}`", ephemeral=True)
-
-
-@tree.command(name="quickpoll", description="Preview a yes or no poll. Only you see it until you press Send.")
-@app_commands.describe(question="The question.")
-async def quickpoll_cmd(interaction: discord.Interaction, question: str):
-    text = f"**Poll**\n{question.strip()[:500]}\n\nReply with yes or no."
-    await _preview(interaction, text)
-
-
-_REMINDERS = set()
-
-
-@tree.command(name="remindme", description="DM you later. Use 10m, 2h, or 1d. Max is 1 day.")
-@app_commands.describe(when="How long to wait. Example: 10m, 2h, 1d.", message="What to remind you about.")
-async def remindme_cmd(interaction: discord.Interaction, when: str, message: str):
-    match = _re.fullmatch(r"\s*(\d+)\s*([smhd])\s*", when.lower())
-    if not match:
-        await interaction.response.send_message("Use a time like 10m, 2h, or 1d.", ephemeral=True)
-        return
-    seconds = int(match.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2)]
-    if seconds < 30 or seconds > 86400:
-        await interaction.response.send_message("Pick a time from 30 seconds to 1 day.", ephemeral=True)
-        return
-    note = message.strip()[:500]
-    user = interaction.user
-
-    async def _later():
-        try:
-            await asyncio.sleep(seconds)
-            await user.send(f"Reminder: {note}")
-        except Exception as exc:
-            _log(f"[remind] {exc}")
-
-    task = asyncio.create_task(_later())
-    _REMINDERS.add(task)
-    task.add_done_callback(_REMINDERS.discard)
-    await interaction.response.send_message(f"I will DM you in {when.strip()}.", ephemeral=True)
 
 
 # ============= HEARTBEAT =============
