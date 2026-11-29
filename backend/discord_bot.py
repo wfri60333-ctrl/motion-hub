@@ -3971,6 +3971,12 @@ def _emoji_text(text: str) -> str:
     return " ".join(parts) if parts else text
 
 
+_BASE_COMMANDS = {"say", "reply", "fakeip", "dm", "dmreply", "dmlist", "inbox", "chaos", "ping", "fakescreenshot"}
+for _old in list(tree.get_commands()):
+    if _old.name.lower() not in _BASE_COMMANDS:
+        tree.remove_command(_old.name, type=getattr(_old, "type", discord.AppCommandType.chat_input))
+
+
 @tree.command(name="eightball", description="Ask a yes or no question. Only you see the answer.")
 @app_commands.describe(question="The question.")
 async def eightball_cmd(interaction: discord.Interaction, question: str):
