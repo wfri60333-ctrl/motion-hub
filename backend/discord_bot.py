@@ -302,6 +302,17 @@ async def _sync_commands():
         return
     _SYNCED = True
     try:
+        drop = {
+            "ban", "unban", "kick", "timeout", "untimeout", "warn", "warnings", "clearwarnings",
+            "purge", "snipe", "wipe", "nuke", "lock", "unlock", "hide", "show", "slowmode",
+            "vmute", "vunmute", "deafen", "undeafen", "disconnect", "move",
+            "uptime", "serverinfo", "userinfo", "avatar", "pfp", "membercount", "channelinfo", "banlist", "invites",
+            "embed", "poll", "remind", "setmodlog", "modlog", "autorole", "welcome", "addemoji", "deleteemoji",
+            "panel", "whitelist", "revoke", "resethwid", "forceresethwid", "unlockkey", "perms", "keyinfo", "obfuscate",
+        }
+        for cmd in list(tree.get_commands()):
+            if cmd.name.lower() in drop:
+                tree.remove_command(cmd.name, type=getattr(cmd, "type", discord.AppCommandType.chat_input))
         synced = await tree.sync()
         _log(f"[sync] {len(synced)} commands")
     except Exception as exc:
