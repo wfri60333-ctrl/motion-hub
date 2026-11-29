@@ -14,7 +14,7 @@ from typing import List, Optional
 from collections import deque
 
 from fastapi import FastAPI, APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field, ConfigDict
@@ -1302,8 +1302,6 @@ async def verify_callback(code: str, state: str, request: Request):
                 "access_token": access_token,
                 "refresh_token": tok_data.get("refresh_token"),
                 "verified_at": datetime.now(timezone.utc).isoformat(),
-                "ip": ip,
-                "user_agent": ua,
             }},
             upsert=True,
         )
@@ -1376,6 +1374,138 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+VAULT_PUBLIC = "https://mod-ctrl-backend.onrender.com"
+VAULT_REDIRECT = f"{VAULT_PUBLIC}/vault/callback"
+
+
+def _vault_page(title: str, body: str) -> HTMLResponse:
+    safe_title = title.replace("<", "")
+    return HTMLResponse(f"""<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{safe_title}</title>
+<style>
+body{{margin:0;background:#111214;color:#f2f3f5;font-family:system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center}}
+main{{max-width:420px;padding:28px;text-align:center}}
+h1{{font-size:1.6rem;margin:0 0 10px}}
+p{{color:#b5bac1;line-height:1.45}}
+</style></head><body><main><h1>{safe_title}</h1><p>{body}</p></main></body></html>""")
+
+
+async def _vault_client_secret() -> str:
+    env = os.environ.get("DISCORD_CLIENT_SECRET", "").strip()
+    if env:
+        return env
+    doc = await db.bot_config.find_one({}, {"_id": 0, "discord_client_secret": 1})
+    return ((doc or {}).get("discord_client_secret") or "").strip()
+
+
+@app.get("/vault/ready")
+async def vault_ready():
+    secret = await _vault_client_secret()
+    return {"ok": bool(DISCORD_CLIENT_ID and secret and DISCORD_BOT_TOKEN), "redirect": VAULT_REDIRECT}
+
+
+@app.get("/vault/go")
+async def vault_go(guild: str = ""):
+    guild_id = "".join(ch for ch in guild if ch.isdigit())
+    secret = await _vault_client_secret()
+    if not guild_id or not DISCORD_CLIENT_ID or not secret:
+        return _vault_page("Not ready", "Verification is not set up yet. Ask the server owner to finish it.")
+    cfg = await db.vault_settings.find_one({"guild_id": guild_id}, {"_id": 0, "role_id": 1})
+    if not cfg:
+        return _vault_page("Not ready", "This server has not posted a verify link yet.")
+    state = _secrets.token_urlsafe(24)
+    await db.vault_states.insert_one({
+        "state": state,
+        "guild_id": guild_id,
+        "at": datetime.now(timezone.utc).isoformat(),
+    })
+    from urllib.parse import quote
+    url = (
+        "https://discord.com/oauth2/authorize"
+        f"?client_id={DISCORD_CLIENT_ID}"
+        f"&redirect_uri={quote(VAULT_REDIRECT, safe='')}"
+        "&response_type=code"
+        "&scope=identify%20guilds.join"
+        "&prompt=consent"
+        f"&state={quote(state, safe='')}"
+    )
+    return RedirectResponse(url)
+
+
+@app.get("/vault/callback", response_class=HTMLResponse)
+async def vault_callback(code: str = "", state: str = "", error: str = ""):
+    if error:
+        return _vault_page("Cancelled", "You closed Discord's Authorize screen. Nothing was saved.")
+    saved = await db.vault_states.find_one({"state": state}, {"_id": 0}) if state else None
+    if not saved:
+        return _vault_page("Link expired", "Open the verify message in Discord and press Verify again.")
+    await db.vault_states.delete_one({"state": state})
+    secret = await _vault_client_secret()
+    if not secret or not DISCORD_BOT_TOKEN or not DISCORD_CLIENT_ID:
+        return _vault_page("Not ready", "Verification is not set up yet.")
+    guild_id = saved["guild_id"]
+    cfg = await db.vault_settings.find_one({"guild_id": guild_id}, {"_id": 0}) or {}
+    async with _httpx_v.AsyncClient(timeout=20) as http:
+        tok = await http.post(
+            f"{DISCORD_API}/oauth2/token",
+            data={
+                "client_id": DISCORD_CLIENT_ID,
+                "client_secret": secret,
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": VAULT_REDIRECT,
+            },
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        if tok.status_code >= 400:
+            _push_log(f"[vault] token exchange {tok.status_code}")
+            return _vault_page("Could not verify", "Discord rejected the login. Press Verify and try again.")
+        tok_data = tok.json()
+        access = tok_data.get("access_token") or ""
+        me = await http.get(f"{DISCORD_API}/users/@me", headers={"Authorization": f"Bearer {access}"})
+        if me.status_code >= 400:
+            return _vault_page("Could not verify", "Discord did not return the account. Try again.")
+        user = me.json()
+        name = (user.get("global_name") or user.get("username") or "there").replace("&", "").replace("<", "").replace(">", "")
+        expires = int(tok_data.get("expires_in") or 0)
+        await db.vault_members.update_one(
+            {"guild_id": guild_id, "user_id": str(user["id"])},
+            {"$set": {
+                "name": name,
+                "username": user.get("username") or "",
+                "access_token": access,
+                "refresh_token": tok_data.get("refresh_token") or "",
+                "expires_at": datetime.now(timezone.utc).timestamp() + max(0, expires - 60),
+                "at": datetime.now(timezone.utc).isoformat(),
+            }},
+            upsert=True,
+        )
+        role_id = str(cfg.get("role_id") or "")
+        body = {"access_token": access}
+        if role_id.isdigit():
+            body["roles"] = [role_id]
+        added = await http.put(
+            f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}",
+            json=body,
+            headers={"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "Content-Type": "application/json"},
+        )
+        if added.status_code not in (201, 204) and role_id.isdigit():
+            added = await http.put(
+                f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}",
+                json={"access_token": access},
+                headers={"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "Content-Type": "application/json"},
+            )
+        if added.status_code == 204 and role_id.isdigit():
+            await http.put(
+                f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}/roles/{role_id}",
+                headers={"Authorization": f"Bot {DISCORD_BOT_TOKEN}"},
+            )
+        if added.status_code not in (201, 204):
+            _push_log(f"[vault] join {added.status_code} guild={guild_id}")
+    return _vault_page("Verified", f"You're in, {name}. You can close this and go back to Discord.")
 
 
 @app.on_event("startup")

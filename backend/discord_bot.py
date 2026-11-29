@@ -4444,8 +4444,88 @@ async def vault_restore_cmd(interaction: discord.Interaction, number: Optional[a
     )
 
 
-@vault_group.command(name="verify", description="Set the verified role and post the Verify button.")
-@app_commands.describe(role="The role people get when they press Verify.")
+VAULT_PUBLIC = "https://mod-ctrl-backend.onrender.com"
+VAULT_REDIRECT = f"{VAULT_PUBLIC}/vault/callback"
+_PULLS = set()
+
+
+async def _vault_secret() -> str:
+    env = os.environ.get("DISCORD_CLIENT_SECRET", "").strip()
+    if env:
+        return env
+    doc = await db.bot_config.find_one({}, {"_id": 0, "discord_client_secret": 1})
+    return ((doc or {}).get("discord_client_secret") or "").strip()
+
+
+def _vault_link(guild_id) -> str:
+    return f"{VAULT_PUBLIC}/vault/go?guild={guild_id}"
+
+
+async def _post_verify_link(channel, guild_id):
+    embed = discord.Embed(
+        title="Verify",
+        description="Press Verify, then press Authorize.\nThat is what lets the bot add you back later.",
+        color=0x57F287,
+    )
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label="Verify", url=_vault_link(guild_id)))
+    await channel.send(embed=embed, view=view)
+
+
+async def _refresh_join_token(http, row: dict, secret: str):
+    refresh = row.get("refresh_token") or ""
+    access = row.get("access_token") or ""
+    expires = float(row.get("expires_at") or 0)
+    if access and expires > datetime.now(timezone.utc).timestamp():
+        return access, refresh
+    if not refresh or not APP_ID or not secret:
+        return "", refresh
+    tok = await http.post(
+        "https://discord.com/api/v10/oauth2/token",
+        data={
+            "client_id": str(APP_ID),
+            "client_secret": secret,
+            "grant_type": "refresh_token",
+            "refresh_token": refresh,
+        },
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    if tok.status_code >= 400:
+        return "", refresh
+    data = tok.json()
+    access = data.get("access_token") or ""
+    refresh = data.get("refresh_token") or refresh
+    expires = datetime.now(timezone.utc).timestamp() + max(0, int(data.get("expires_in") or 0) - 60)
+    await db.vault_members.update_one(
+        {"guild_id": row.get("guild_id"), "user_id": row.get("user_id")},
+        {"$set": {"access_token": access, "refresh_token": refresh, "expires_at": expires}},
+    )
+    return access, refresh
+
+
+@vault_group.command(name="secret", description="Save the bot's client secret so Authorize can force people in. Only the bot owner.")
+@app_commands.describe(secret="The Client Secret from the Discord Developer Portal. OAuth2 page.")
+async def vault_secret_cmd(interaction: discord.Interaction, secret: str):
+    info = await interaction.client.application_info()
+    owner = getattr(info, "owner", None)
+    if owner is None or interaction.user.id != owner.id:
+        await interaction.response.send_message("Only the bot owner can save this.", ephemeral=True)
+        return
+    cleaned = secret.strip()
+    if len(cleaned) < 20:
+        await interaction.response.send_message("That does not look like a client secret.", ephemeral=True)
+        return
+    await db.bot_config.update_one({}, {"$set": {"discord_client_secret": cleaned}}, upsert=True)
+    await interaction.response.send_message(
+        "Saved. In the Discord Developer Portal, open your bot, then OAuth2, and add this redirect:\n"
+        f"`{VAULT_REDIRECT}`\n"
+        "Then use /vault verify in the channel.",
+        ephemeral=True,
+    )
+
+
+@vault_group.command(name="verify", description="Set the verified role and post the Authorize link in this channel.")
+@app_commands.describe(role="The role people get after they press Authorize.")
 async def vault_verify_cmd(interaction: discord.Interaction, role: discord.Role):
     if interaction.guild is None or not _vault_staff(interaction):
         await interaction.response.send_message("You need Manage Server.", ephemeral=True)
@@ -4453,77 +4533,157 @@ async def vault_verify_cmd(interaction: discord.Interaction, role: discord.Role)
     if role.managed or role.is_default():
         await interaction.response.send_message("Pick a normal role.", ephemeral=True)
         return
+    secret = await _vault_secret()
+    if not secret:
+        await interaction.response.send_message(
+            "Save the client secret first with /vault secret.\n"
+            f"Then add this redirect in the Developer Portal:\n`{VAULT_REDIRECT}`",
+            ephemeral=True,
+        )
+        return
     await db.vault_settings.update_one(
         {"guild_id": str(interaction.guild.id)},
         {"$set": {"role_id": str(role.id), "channel_id": str(interaction.channel_id)}},
         upsert=True,
     )
-    embed = discord.Embed(
-        title="Verify",
-        description="Press Verify to unlock the server.",
-        color=0x57F287,
+    try:
+        await _post_verify_link(interaction.channel, interaction.guild.id)
+    except discord.Forbidden:
+        await interaction.response.send_message("I need Send Messages in this channel, and the bot has to be in the server.", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        f"Verify link posted. The role is {role.mention}. People must press Authorize, not just close the page.",
+        ephemeral=True,
     )
-    await interaction.channel.send(embed=embed, view=VaultVerify())
-    await interaction.response.send_message(f"Verify message posted. The role is {role.mention}.", ephemeral=True)
 
 
-@vault_group.command(name="members", description="See who pressed Verify in a server.")
+@vault_group.command(name="link", description="Post the Authorize link again in this channel.")
+async def vault_link_cmd(interaction: discord.Interaction):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    cfg = await db.vault_settings.find_one({"guild_id": str(interaction.guild.id)}, {"_id": 0, "role_id": 1})
+    if not cfg:
+        await interaction.response.send_message("Use /vault verify first so the role is set.", ephemeral=True)
+        return
+    if not await _vault_secret():
+        await interaction.response.send_message(
+            f"Save the client secret with /vault secret, and add this redirect:\n`{VAULT_REDIRECT}`",
+            ephemeral=True,
+        )
+        return
+    try:
+        await _post_verify_link(interaction.channel, interaction.guild.id)
+    except discord.Forbidden:
+        await interaction.response.send_message("I need Send Messages in this channel.", ephemeral=True)
+        return
+    await interaction.response.send_message("Verify link posted. Only you can see this.", ephemeral=True)
+
+
+@vault_group.command(name="members", description="See who authorized the bot, and who can be added back.")
 @app_commands.describe(server_id="A server ID. Leave empty for this server.")
 async def vault_members_cmd(interaction: discord.Interaction, server_id: Optional[str] = None):
-    if not _vault_staff(interaction) and interaction.guild is None:
+    if interaction.guild is None or not _vault_staff(interaction):
         await interaction.response.send_message("You need Manage Server.", ephemeral=True)
         return
-    if interaction.guild is not None and not _vault_staff(interaction):
-        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
-        return
-    gid = _re.sub(r"\D", "", server_id or "") or (str(interaction.guild.id) if interaction.guild else "")
-    if not gid:
-        await interaction.response.send_message("Use this in a server or paste a server ID.", ephemeral=True)
-        return
-    rows = await db.vault_members.find({"guild_id": gid}, {"_id": 0}).sort("at", -1).to_list(20)
+    gid = _re.sub(r"\D", "", server_id or "") or str(interaction.guild.id)
+    rows = await db.vault_members.find({"guild_id": gid}, {"_id": 0, "name": 1, "user_id": 1, "refresh_token": 1}).sort("at", -1).to_list(20)
     count = await db.vault_members.count_documents({"guild_id": gid})
+    ready = await db.vault_members.count_documents({"guild_id": gid, "refresh_token": {"$nin": ["", None]}})
     if not rows:
-        await interaction.response.send_message("Nobody has verified for that server.", ephemeral=True)
+        await interaction.response.send_message("Nobody has authorized for that server.", ephemeral=True)
         return
-    lines = [f"{row.get('name') or 'user'} · `{row.get('user_id')}`" for row in rows]
+    lines = []
+    for row in rows:
+        mark = "can be added" if row.get("refresh_token") else "not authorized"
+        lines.append(f"{row.get('name') or 'user'} · `{row.get('user_id')}` · {mark}")
     extra = f"\n+{count - len(rows)} more" if count > len(rows) else ""
-    await interaction.response.send_message(f"**{count} verified**\n" + "\n".join(lines) + extra, ephemeral=True)
+    await interaction.response.send_message(f"**{count} verified · {ready} can be force-added**\n" + "\n".join(lines) + extra, ephemeral=True)
 
 
-@vault_group.command(name="pull", description="DM verified people an invite to this server.")
-@app_commands.describe(server_id="The old server ID the members verified in. Leave empty for this server.")
+@vault_group.command(name="pull", description="Force authorized people into this server. The bot must already be here.")
+@app_commands.describe(server_id="The old server ID they verified in. Leave empty for this server.")
 async def vault_pull_cmd(interaction: discord.Interaction, server_id: Optional[str] = None):
     if interaction.guild is None or not _vault_staff(interaction):
         await interaction.response.send_message("You need Manage Server, and you have to use this in the server they should join.", ephemeral=True)
         return
-    gid = _re.sub(r"\D", "", server_id or "") or str(interaction.guild.id)
+    secret = await _vault_secret()
+    if not secret:
+        await interaction.response.send_message("Save the client secret with /vault secret first.", ephemeral=True)
+        return
+    source = _re.sub(r"\D", "", server_id or "") or str(interaction.guild.id)
+    target = str(interaction.guild.id)
+    role_id = ""
+    cfg = await db.vault_settings.find_one({"guild_id": target}, {"_id": 0, "role_id": 1})
+    if cfg and str(cfg.get("role_id") or "").isdigit():
+        role_id = str(cfg["role_id"])
     await interaction.response.defer(ephemeral=True)
-    try:
-        invite = await interaction.channel.create_invite(max_age=86400, max_uses=0, unique=True, reason="Vault pull")
-    except Exception:
-        await interaction.followup.send("I need Create Invite in this channel.", ephemeral=True)
+    rows = await db.vault_members.find({"guild_id": source}, {"_id": 0}).to_list(150)
+    todo = [row for row in rows if target not in (row.get("joined") or []) and (row.get("refresh_token") or row.get("access_token"))]
+    if not todo:
+        await interaction.followup.send("Nobody authorized can be added. They have to press Verify and Authorize first.", ephemeral=True)
         return
-    rows = await db.vault_members.find({"guild_id": gid}, {"_id": 0, "user_id": 1}).to_list(100)
-    if not rows:
-        await interaction.followup.send("Nobody has verified for that server yet.", ephemeral=True)
-        return
-    sent = 0
-    failed = 0
-    for row in rows:
-        uid = str(row.get("user_id") or "")
-        if not uid.isdigit():
-            continue
+
+    async def _run():
+        added = already = failed = 0
         try:
-            user = interaction.client.get_user(int(uid)) or await interaction.client.fetch_user(int(uid))
-            await user.send(f"The server is back.\n{invite.url}")
-            sent += 1
+            await interaction.edit_original_response(content=f"Adding 0/{len(todo)}...")
         except Exception:
-            failed += 1
-        await asyncio.sleep(0.7)
-    await interaction.followup.send(
-        f"Sent the invite to {sent} people. {failed} could not be DMed. Discord will not force people in. They have to open the invite.",
-        ephemeral=True,
-    )
+            pass
+        async with httpx.AsyncClient(timeout=20) as http:
+            for index, row in enumerate(todo, start=1):
+                uid = str(row.get("user_id") or "")
+                row["guild_id"] = source
+                access, _refresh = await _refresh_join_token(http, row, secret)
+                if not access or not uid.isdigit():
+                    failed += 1
+                    continue
+                body = {"access_token": access}
+                if role_id:
+                    body["roles"] = [role_id]
+                result = await http.put(
+                    f"https://discord.com/api/v10/guilds/{target}/members/{uid}",
+                    json=body,
+                    headers={"Authorization": f"Bot {TOKEN}", "Content-Type": "application/json"},
+                )
+                if result.status_code not in (201, 204) and role_id:
+                    result = await http.put(
+                        f"https://discord.com/api/v10/guilds/{target}/members/{uid}",
+                        json={"access_token": access},
+                        headers={"Authorization": f"Bot {TOKEN}", "Content-Type": "application/json"},
+                    )
+                if result.status_code == 201:
+                    added += 1
+                    await db.vault_members.update_one(
+                        {"guild_id": source, "user_id": uid},
+                        {"$addToSet": {"joined": target}},
+                    )
+                elif result.status_code == 204:
+                    already += 1
+                    await db.vault_members.update_one(
+                        {"guild_id": source, "user_id": uid},
+                        {"$addToSet": {"joined": target}},
+                    )
+                else:
+                    failed += 1
+                    _log(f"[vault-pull] {result.status_code} user={uid}")
+                if index % 5 == 0:
+                    try:
+                        await interaction.edit_original_response(content=f"Adding {index}/{len(todo)}... {added} new, {already} already in, {failed} failed.")
+                    except Exception:
+                        pass
+                await asyncio.sleep(1.2)
+        text = f"Done. {added} added, {already} already in, {failed} failed."
+        if failed:
+            text += " Failed usually means they removed the app, they are banned, or the bot is missing Create Invite."
+        try:
+            await interaction.edit_original_response(content=text)
+        except Exception:
+            _log(f"[vault-pull] {text}")
+
+    task = asyncio.create_task(_run())
+    _PULLS.add(task)
+    task.add_done_callback(_PULLS.discard)
 
 
 tree.add_command(vault_group)
