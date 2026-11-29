@@ -275,6 +275,10 @@ async def on_ready():
         client.add_view(FakeIpView())
     except Exception as e:
         _log(f"[fakeip-view] failed: {e}")
+    try:
+        client.add_view(VaultVerify())
+    except Exception as e:
+        _log(f"[vault-view] failed: {e}")
     await _push_runtime()
     _preload_shot_fonts()
     try:
@@ -4158,6 +4162,371 @@ async def _send_pfp(interaction: discord.Interaction, user: discord.abc.User):
 @app_commands.describe(user="The person. Leave empty to use yourself.")
 async def pfp_cmd(interaction: discord.Interaction, user: Optional[discord.User] = None):
     await _send_pfp(interaction, user or interaction.user)
+
+
+def _vault_staff(interaction: discord.Interaction) -> bool:
+    member = interaction.user
+    perms = getattr(member, "guild_permissions", None)
+    return bool(perms and (perms.manage_guild or perms.administrator))
+
+
+def _channel_kind(channel) -> Optional[str]:
+    kinds = {
+        discord.ChannelType.text: "text",
+        discord.ChannelType.news: "news",
+        discord.ChannelType.voice: "voice",
+        discord.ChannelType.stage_voice: "stage",
+        discord.ChannelType.forum: "forum",
+    }
+    return kinds.get(channel.type)
+
+
+async def _vault_backup(guild: discord.Guild) -> dict:
+    roles = []
+    for role in guild.roles:
+        if role.managed:
+            continue
+        roles.append({
+            "name": role.name,
+            "color": role.color.value,
+            "hoist": role.hoist,
+            "mentionable": role.mentionable,
+            "permissions": role.permissions.value,
+            "position": role.position,
+            "everyone": role.is_default(),
+        })
+    categories = []
+    channels = []
+    for category in guild.categories:
+        categories.append({"name": category.name, "position": category.position})
+    for channel in guild.channels:
+        if isinstance(channel, discord.CategoryChannel):
+            continue
+        kind = _channel_kind(channel)
+        if not kind:
+            continue
+        overwrites = []
+        for target, overwrite in channel.overwrites.items():
+            if not isinstance(target, discord.Role):
+                continue
+            allow, deny = overwrite.pair()
+            overwrites.append({"role": target.name, "allow": allow.value, "deny": deny.value})
+        row = {
+            "name": channel.name,
+            "type": kind,
+            "category": channel.category.name if channel.category else None,
+            "position": channel.position,
+            "topic": (getattr(channel, "topic", None) or "")[:1000],
+            "nsfw": bool(getattr(channel, "is_nsfw", lambda: False)()),
+            "slowmode": int(getattr(channel, "slowmode_delay", 0) or 0),
+            "overwrites": overwrites[:30],
+        }
+        channels.append(row)
+    return {
+        "guild_id": str(guild.id),
+        "guild_name": guild.name,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "roles": roles,
+        "categories": categories,
+        "channels": channels[:500],
+    }
+
+
+async def _apply_overwrites(channel, guild: discord.Guild, rows):
+    for row in rows or []:
+        role = discord.utils.get(guild.roles, name=row.get("role"))
+        if role is None:
+            continue
+        allow = discord.Permissions(int(row.get("allow") or 0))
+        deny = discord.Permissions(int(row.get("deny") or 0))
+        try:
+            await channel.set_permissions(role, overwrite=discord.PermissionOverwrite.from_pair(allow, deny))
+        except Exception:
+            continue
+
+
+async def _restore_backup(guild: discord.Guild, doc: dict) -> str:
+    made_roles = 0
+    for row in sorted(doc.get("roles") or [], key=lambda item: item.get("position") or 0):
+        if row.get("everyone"):
+            try:
+                await guild.default_role.edit(permissions=discord.Permissions(int(row.get("permissions") or 0)))
+            except Exception:
+                pass
+            continue
+        if discord.utils.get(guild.roles, name=row.get("name")):
+            continue
+        try:
+            await guild.create_role(
+                name=str(row.get("name") or "role")[:100],
+                colour=discord.Colour(int(row.get("color") or 0)),
+                hoist=bool(row.get("hoist")),
+                mentionable=bool(row.get("mentionable")),
+                permissions=discord.Permissions(int(row.get("permissions") or 0)),
+            )
+            made_roles += 1
+        except Exception:
+            continue
+    made_categories = 0
+    category_map = {category.name: category for category in guild.categories}
+    for row in doc.get("categories") or []:
+        name = row.get("name")
+        if not name or name in category_map:
+            continue
+        try:
+            category_map[name] = await guild.create_category(name=name[:100])
+            made_categories += 1
+        except Exception:
+            continue
+    existing = {channel.name for channel in guild.channels}
+    made_channels = 0
+    for row in doc.get("channels") or []:
+        name = row.get("name")
+        if not name or name in existing:
+            continue
+        category = category_map.get(row.get("category"))
+        kind = row.get("type")
+        try:
+            if kind == "voice":
+                channel = await guild.create_voice_channel(name=name[:100], category=category)
+            elif kind == "stage":
+                channel = await guild.create_stage_channel(name=name[:100], category=category)
+            elif kind == "forum":
+                channel = await guild.create_forum(name=name[:100], category=category)
+            else:
+                channel = await guild.create_text_channel(
+                    name=name[:100],
+                    category=category,
+                    topic=row.get("topic") or None,
+                    nsfw=bool(row.get("nsfw")),
+                    slowmode_delay=min(21600, int(row.get("slowmode") or 0)),
+                )
+            await _apply_overwrites(channel, guild, row.get("overwrites"))
+            existing.add(name)
+            made_channels += 1
+        except Exception:
+            continue
+    return f"Added {made_roles} roles, {made_categories} categories, and {made_channels} channels. Existing ones were left alone."
+
+
+class VaultVerify(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Verify", style=discord.ButtonStyle.success, custom_id="vault:verify")
+    async def verify(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this in a server.", ephemeral=True)
+            return
+        doc = await db.vault_settings.find_one({"guild_id": str(interaction.guild.id)}, {"_id": 0})
+        role_id = int(doc["role_id"]) if doc and str(doc.get("role_id") or "").isdigit() else 0
+        role = interaction.guild.get_role(role_id) if role_id else None
+        if role is None:
+            await interaction.response.send_message("Verification is not set up.", ephemeral=True)
+            return
+        member = interaction.user if isinstance(interaction.user, discord.Member) else interaction.guild.get_member(interaction.user.id)
+        if member is None:
+            await interaction.response.send_message("I can't see you in this server.", ephemeral=True)
+            return
+        if role in member.roles:
+            await interaction.response.send_message("You are already verified.", ephemeral=True)
+            return
+        try:
+            await member.add_roles(role, reason="Vault verify")
+        except discord.Forbidden:
+            await interaction.response.send_message("Move my role above the verify role.", ephemeral=True)
+            return
+        await db.vault_members.update_one(
+            {"guild_id": str(interaction.guild.id), "user_id": str(member.id)},
+            {"$set": {"name": str(member), "at": datetime.now(timezone.utc).isoformat()}},
+            upsert=True,
+        )
+        await interaction.response.send_message("You are verified.", ephemeral=True)
+
+
+class VaultRestoreView(discord.ui.View):
+    def __init__(self, backup_id: str):
+        super().__init__(timeout=90)
+        self.backup_id = backup_id
+        self.owner_id = None
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if self.owner_id and interaction.user.id != self.owner_id:
+            await interaction.response.send_message("This isn't yours.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Restore", style=discord.ButtonStyle.danger)
+    async def go(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this in a server.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        doc = await db.vault_backups.find_one({"id": self.backup_id}, {"_id": 0})
+        if not doc:
+            await interaction.followup.send("That backup is gone.", ephemeral=True)
+            return
+        try:
+            text = await _restore_backup(interaction.guild, doc)
+        except Exception as exc:
+            _log(f"[vault-restore] {exc}")
+            await interaction.followup.send("Restore failed. I need Manage Roles and Manage Channels.", ephemeral=True)
+            return
+        await interaction.edit_original_response(content=text, view=None)
+
+
+vault_group = app_commands.Group(
+    name="vault",
+    description="Back up a server, verify members, and invite them back.",
+)
+
+
+@vault_group.command(name="backup", description="Save this server's roles, categories, and channels.")
+async def vault_backup_cmd(interaction: discord.Interaction):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    doc = await _vault_backup(interaction.guild)
+    import uuid as _uuid
+    doc["id"] = str(_uuid.uuid4())
+    doc["by"] = str(interaction.user.id)
+    await db.vault_backups.insert_one(doc)
+    saved = await db.vault_backups.find({"guild_id": str(interaction.guild.id)}, {"_id": 0, "id": 1, "created_at": 1}).sort("created_at", -1).to_list(20)
+    for old in saved[8:]:
+        await db.vault_backups.delete_one({"id": old["id"]})
+    await interaction.followup.send(
+        f"Saved **{interaction.guild.name}**.\n{len(doc['roles'])} roles, {len(doc['categories'])} categories, {len(doc['channels'])} channels.\nServer ID: `{interaction.guild.id}`",
+        ephemeral=True,
+    )
+
+
+@vault_group.command(name="list", description="Show saved backups for this server.")
+async def vault_list_cmd(interaction: discord.Interaction):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    rows = await db.vault_backups.find(
+        {"guild_id": str(interaction.guild.id)},
+        {"_id": 0, "created_at": 1, "roles": 1, "channels": 1},
+    ).sort("created_at", -1).to_list(8)
+    if not rows:
+        await interaction.response.send_message("No backups yet. Use /vault backup.", ephemeral=True)
+        return
+    lines = []
+    for index, row in enumerate(rows, start=1):
+        when = (row.get("created_at") or "")[:16].replace("T", " ")
+        lines.append(f"**{index}.** {when} · {len(row.get('roles') or [])} roles · {len(row.get('channels') or [])} channels")
+    await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+
+@vault_group.command(name="restore", description="Add the saved roles and channels back. It does not delete what is already here.")
+@app_commands.describe(number="Which backup. 1 is the newest. Leave empty for the newest.")
+async def vault_restore_cmd(interaction: discord.Interaction, number: Optional[app_commands.Range[int, 1, 8]] = None):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    rows = await db.vault_backups.find(
+        {"guild_id": str(interaction.guild.id)},
+        {"_id": 0, "id": 1, "created_at": 1},
+    ).sort("created_at", -1).to_list(8)
+    pick = int(number or 1) - 1
+    if pick >= len(rows):
+        await interaction.response.send_message("That backup does not exist.", ephemeral=True)
+        return
+    view = VaultRestoreView(rows[pick]["id"])
+    view.owner_id = interaction.user.id
+    when = (rows[pick].get("created_at") or "")[:16].replace("T", " ")
+    await interaction.response.send_message(
+        f"Restore the {when} backup into **{interaction.guild.name}**? Nothing already here gets deleted.",
+        view=view,
+        ephemeral=True,
+    )
+
+
+@vault_group.command(name="verify", description="Set the verified role and post the Verify button.")
+@app_commands.describe(role="The role people get when they press Verify.")
+async def vault_verify_cmd(interaction: discord.Interaction, role: discord.Role):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    if role.managed or role.is_default():
+        await interaction.response.send_message("Pick a normal role.", ephemeral=True)
+        return
+    await db.vault_settings.update_one(
+        {"guild_id": str(interaction.guild.id)},
+        {"$set": {"role_id": str(role.id), "channel_id": str(interaction.channel_id)}},
+        upsert=True,
+    )
+    embed = discord.Embed(
+        title="Verify",
+        description="Press Verify to unlock the server.",
+        color=0x57F287,
+    )
+    await interaction.channel.send(embed=embed, view=VaultVerify())
+    await interaction.response.send_message(f"Verify message posted. The role is {role.mention}.", ephemeral=True)
+
+
+@vault_group.command(name="members", description="See who pressed Verify in a server.")
+@app_commands.describe(server_id="A server ID. Leave empty for this server.")
+async def vault_members_cmd(interaction: discord.Interaction, server_id: Optional[str] = None):
+    if not _vault_staff(interaction) and interaction.guild is None:
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    if interaction.guild is not None and not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    gid = _re.sub(r"\D", "", server_id or "") or (str(interaction.guild.id) if interaction.guild else "")
+    if not gid:
+        await interaction.response.send_message("Use this in a server or paste a server ID.", ephemeral=True)
+        return
+    rows = await db.vault_members.find({"guild_id": gid}, {"_id": 0}).sort("at", -1).to_list(20)
+    count = await db.vault_members.count_documents({"guild_id": gid})
+    if not rows:
+        await interaction.response.send_message("Nobody has verified for that server.", ephemeral=True)
+        return
+    lines = [f"{row.get('name') or 'user'} · `{row.get('user_id')}`" for row in rows]
+    extra = f"\n+{count - len(rows)} more" if count > len(rows) else ""
+    await interaction.response.send_message(f"**{count} verified**\n" + "\n".join(lines) + extra, ephemeral=True)
+
+
+@vault_group.command(name="pull", description="DM verified people an invite to this server.")
+@app_commands.describe(server_id="The old server ID the members verified in. Leave empty for this server.")
+async def vault_pull_cmd(interaction: discord.Interaction, server_id: Optional[str] = None):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server, and you have to use this in the server they should join.", ephemeral=True)
+        return
+    gid = _re.sub(r"\D", "", server_id or "") or str(interaction.guild.id)
+    await interaction.response.defer(ephemeral=True)
+    try:
+        invite = await interaction.channel.create_invite(max_age=86400, max_uses=0, unique=True, reason="Vault pull")
+    except Exception:
+        await interaction.followup.send("I need Create Invite in this channel.", ephemeral=True)
+        return
+    rows = await db.vault_members.find({"guild_id": gid}, {"_id": 0, "user_id": 1}).to_list(100)
+    if not rows:
+        await interaction.followup.send("Nobody has verified for that server yet.", ephemeral=True)
+        return
+    sent = 0
+    failed = 0
+    for row in rows:
+        uid = str(row.get("user_id") or "")
+        if not uid.isdigit():
+            continue
+        try:
+            user = interaction.client.get_user(int(uid)) or await interaction.client.fetch_user(int(uid))
+            await user.send(f"The server is back.\n{invite.url}")
+            sent += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.7)
+    await interaction.followup.send(
+        f"Sent the invite to {sent} people. {failed} could not be DMed. Discord will not force people in. They have to open the invite.",
+        ephemeral=True,
+    )
+
+
+tree.add_command(vault_group)
 
 
 # ============= HEARTBEAT =============
