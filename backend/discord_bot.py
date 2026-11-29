@@ -1022,28 +1022,29 @@ async def serverinfo_cmd(interaction: discord.Interaction):
     await _reply(interaction, "", embed=e, ephemeral=False)
 
 
-@tree.command(name="userinfo", description="Show information about a member.")
-@guild_only()
-async def userinfo_cmd(interaction: discord.Interaction, user: Optional[discord.Member] = None):
-    u = user or interaction.user
-    e = discord.Embed(title=str(u), color=0x007AFF, timestamp=u.created_at)
-    if u.display_avatar: e.set_thumbnail(url=u.display_avatar.url)
-    e.add_field(name="ID", value=str(u.id))
-    if isinstance(u, discord.Member):
-        e.add_field(name="Nickname", value=u.nick or "—")
-        e.add_field(name="Joined", value=u.joined_at.strftime("%Y-%m-%d") if u.joined_at else "—")
-        e.add_field(name="Top Role", value=u.top_role.mention if u.top_role else "—")
-        e.add_field(name="Bot", value=str(u.bot))
-    e.set_footer(text="Account created")
-    await _reply(interaction, "", embed=e, ephemeral=False)
+@tree.command(name="userinfo", description="Show someone's info, including their user ID. Only you see it.")
+@app_commands.describe(user="The person. Leave empty to use yourself.")
+async def userinfo_cmd(interaction: discord.Interaction, user: Optional[discord.User] = None):
+    person = user or interaction.user
+    member = person if isinstance(person, discord.Member) else None
+    if member is None and interaction.guild is not None:
+        member = interaction.guild.get_member(person.id)
+    embed = discord.Embed(title=_who(person), color=0x5865F2)
+    embed.set_thumbnail(url=person.display_avatar.replace(size=256).url)
+    embed.add_field(name="User ID", value=f"`{person.id}`", inline=False)
+    embed.add_field(name="Username", value=getattr(person, "name", None) or "—", inline=True)
+    embed.add_field(name="Account created", value=person.created_at.strftime("%Y-%m-%d"), inline=True)
+    if member is not None:
+        embed.add_field(name="Nickname", value=member.nick or "—", inline=True)
+        embed.add_field(name="Joined", value=member.joined_at.strftime("%Y-%m-%d") if member.joined_at else "—", inline=True)
+        embed.add_field(name="Top role", value=member.top_role.mention if member.top_role else "—", inline=True)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-@tree.command(name="avatar", description="Show a user's avatar.")
+@tree.command(name="avatar", description="Show someone's profile picture. Only you see it.")
+@app_commands.describe(user="The person. Leave empty to use yourself.")
 async def avatar_cmd(interaction: discord.Interaction, user: Optional[discord.User] = None):
-    u = user or interaction.user
-    e = discord.Embed(title=f"{u}'s avatar", color=0x007AFF)
-    if u.display_avatar: e.set_image(url=u.display_avatar.url)
-    await _reply(interaction, "", embed=e, ephemeral=False)
+    await _send_pfp(interaction, user or interaction.user)
 
 
 @tree.command(name="membercount", description="Total members in this server.")
@@ -1111,13 +1112,25 @@ async def embed_cmd(interaction: discord.Interaction, title: str, description: s
     await _reply(interaction, _ok("Embed sent."))
 
 
-@tree.command(name="poll", description="Create a simple yes/no poll.")
-@guild_only()
+@tree.command(name="poll", description="Post a yes or no poll. It does not say who made it.")
+@app_commands.describe(question="The question.")
 async def poll_cmd(interaction: discord.Interaction, question: str):
-    msg = await interaction.channel.send(f"📊 **Poll:** {question}\n_by {interaction.user.mention}_")
-    await msg.add_reaction("✅")
-    await msg.add_reaction("❌")
-    await _reply(interaction, _ok("Poll posted."))
+    question = question.strip()
+    if not question:
+        await interaction.response.send_message("Type a question.", ephemeral=True)
+        return
+    text = f"**Poll**\n{question[:500]}"
+    channel = interaction.channel if interaction.guild is not None else None
+    if channel is not None:
+        try:
+            msg = await channel.send(text)
+            await msg.add_reaction("✅")
+            await msg.add_reaction("❌")
+            await interaction.response.send_message("Poll posted. Only you can see this.", ephemeral=True)
+            return
+        except Exception as exc:
+            _log(f"[poll] {exc}")
+    await _preview(interaction, text + "\n\nYes or no.")
 
 
 @tree.command(name="remind", description="DM you a reminder after a duration (e.g. 10m).")
@@ -3895,25 +3908,6 @@ async def _preview(interaction: discord.Interaction, text: str, times: int = 1):
     await send(**payload)
 
 
-def _hack_log(name: str) -> str:
-    ip = ".".join(str(_random.randint(11, 220)) for _ in range(4))
-    port = _random.choice((22, 80, 443, 3389, 8080))
-    mac = ":".join(f"{_random.randint(0, 255):02x}" for _ in range(6))
-    lines = [
-        f"target {name}",
-        f"resolving {ip}:{port}",
-        f"mac {mac}",
-        "handshake ok",
-        f"session {_random.randint(100000, 999999)}",
-        "pulling profile",
-        "token cache miss",
-        "dumping sessions",
-        "writing report",
-        "done",
-    ]
-    return "```\n" + "\n".join(lines) + "\n```"
-
-
 def _nuke_log() -> str:
     names = ["general", "chat", "memes", "media", "staff", "bots", "commands", "vc", "spoilers", "off-topic"]
     picked = _random.sample(names, 6)
@@ -3924,18 +3918,6 @@ def _nuke_log() -> str:
     lines.append(f"Roles removed {_random.randint(4, 30)}")
     lines.append("Audit log cleared")
     return "\n".join(lines)
-
-
-def _glitch_text() -> str:
-    base = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-    marks = [chr(code) for code in range(0x0300, 0x036F)]
-    chunks = []
-    while sum(len(part) for part in chunks) < 1600:
-        char = _random.choice(base)
-        chunks.append(char + "".join(_random.choice(marks) for _ in range(_random.randint(2, 6))))
-        if _random.random() < 0.06:
-            chunks.append("\n")
-    return _clip("".join(chunks))
 
 
 def _mock_text(text: str) -> str:
@@ -4049,19 +4031,6 @@ async def fakeban_cmd(interaction: discord.Interaction, user: discord.User, reas
     await _preview(interaction, text)
 
 
-@tree.command(name="fakekick", description="Preview a kick message. Only you see it until you press Send.")
-@app_commands.describe(user="The person it looks like got kicked.", reason="The reason shown on the message.")
-async def fakekick_cmd(interaction: discord.Interaction, user: discord.User, reason: str):
-    text = f"**{_who(user)} was kicked.**\nReason: {reason.strip()[:300]}"
-    await _preview(interaction, text)
-
-
-@tree.command(name="fakehack", description="Preview a fake hack log for someone. Only you see it until you press Send.")
-@app_commands.describe(user="The person the log is about.")
-async def fakehack_cmd(interaction: discord.Interaction, user: discord.User):
-    await _preview(interaction, _hack_log(_who(user)))
-
-
 @tree.command(name="ghostping", description="Ping someone, then delete it. They get the ping. The message does not stay.")
 @app_commands.describe(user="The person to ping.")
 async def ghostping_cmd(interaction: discord.Interaction, user: discord.User):
@@ -4107,11 +4076,6 @@ async def fakemute_cmd(interaction: discord.Interaction, user: discord.User, len
 async def fakeannounce_cmd(interaction: discord.Interaction, title: str, message: str):
     text = f"**{title.strip()[:120]}**\n{message.strip()[:1800]}"
     await _preview(interaction, text)
-
-
-@tree.command(name="glitch", description="Preview a long glitch message. Only you see it until you press Send.")
-async def glitch_cmd(interaction: discord.Interaction):
-    await _preview(interaction, _glitch_text())
 
 
 @tree.command(name="spoof", description="Preview text that looks like a system note. Only you see it until you press Send.")
@@ -4170,6 +4134,19 @@ async def stamp_cmd(interaction: discord.Interaction):
         f"Relative: `<t:{unix}:R>`",
     ]
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+
+async def _send_pfp(interaction: discord.Interaction, user: discord.abc.User):
+    embed = discord.Embed(title=_who(user), color=0x5865F2)
+    embed.set_image(url=user.display_avatar.replace(size=512).url)
+    embed.add_field(name="User ID", value=f"`{user.id}`")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@tree.command(name="pfp", description="Show someone's profile picture. Only you see it.")
+@app_commands.describe(user="The person. Leave empty to use yourself.")
+async def pfp_cmd(interaction: discord.Interaction, user: Optional[discord.User] = None):
+    await _send_pfp(interaction, user or interaction.user)
 
 
 # ============= HEARTBEAT =============
