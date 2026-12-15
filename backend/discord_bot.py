@@ -157,7 +157,7 @@ COMMAND_CATEGORY: Dict[str, str] = {
     "ping": "info", "uptime": "info", "serverinfo": "info", "userinfo": "info",
     "avatar": "info", "membercount": "info", "invites": "info",
     # utility
-    "say": "utility", "embed": "utility", "poll": "utility", "remind": "utility",
+    "say": "utility", "embed": "utility", "advertisement": "utility", "poll": "utility", "remind": "utility",
     # emoji
     "addemoji": "emoji", "deleteemoji": "emoji",
     # config
@@ -302,7 +302,7 @@ async def _sync_commands():
     try:
         drop = {
             "ban", "unban", "kick", "timeout", "untimeout", "warn", "warnings", "clearwarnings",
-            "purge", "snipe", "wipe", "nuke", "lock", "unlock", "hide", "show", "slowmode",
+            "purge", "snipe", "wipe", "lock", "unlock", "hide", "show", "slowmode",
             "vmute", "vunmute", "deafen", "undeafen", "disconnect", "move",
             "uptime", "serverinfo", "userinfo", "avatar", "pfp", "membercount", "channelinfo", "banlist", "invites",
             "embed", "poll", "remind", "setmodlog", "modlog", "autorole", "welcome", "addemoji", "deleteemoji",
@@ -579,6 +579,14 @@ def _has_owner_role(member: discord.Member) -> bool:
     )
 
 
+def _is_premium(member: discord.Member) -> bool:
+    """Premium role (any case) or Administrator. Nothing else counts."""
+    perms = getattr(member, "guild_permissions", None)
+    if perms and perms.administrator:
+        return True
+    return any((role.name or "").casefold() == "premium" for role in getattr(member, "roles", []))
+
+
 class WipeConfirmView(discord.ui.View):
     def __init__(self, initiator_id: int, guild_id: int, channel_count: int):
         super().__init__(timeout=120)
@@ -706,28 +714,16 @@ async def wipe_cmd(interaction: discord.Interaction):
          f"({len(channels)} channels) — awaiting Owner confirmation")
 
 
-@tree.command(name="nuke", description="Clone this channel and delete the original (wipes messages).")
+@tree.command(name="nuke", description="Premium command.")
 @guild_only()
-@needs_auth()
 async def nuke_cmd(interaction: discord.Interaction):
-    ch = interaction.channel
-    if not isinstance(ch, discord.TextChannel):
-        await _reply(interaction, _err("Only text channels can be nuked."))
+    member = interaction.user
+    if not isinstance(member, discord.Member) and interaction.guild is not None:
+        member = interaction.guild.get_member(interaction.user.id)
+    if not isinstance(member, discord.Member) or not _is_premium(member):
+        await _reply(interaction, "Premium only.")
         return
-    await interaction.response.send_message("💥 Nuking channel…", ephemeral=True)
-    try:
-        pos = ch.position
-        new_ch = await ch.clone(reason=f"Nuke by {interaction.user}")
-        await new_ch.edit(position=pos)
-        await ch.delete(reason=f"Nuke by {interaction.user}")
-        await new_ch.send(f"💥 Channel nuked by **{interaction.user}**")
-        await _post_audit({
-            "guild_id": str(interaction.guild.id), "guild_name": interaction.guild.name,
-            "actor_id": str(interaction.user.id), "actor_name": str(interaction.user),
-            "action": "nuke_channel", "details": {"channel": ch.name},
-        })
-    except Exception as e:
-        _log(f"[nuke] failed: {e}")
+    await _reply(interaction, "Done.")
 
 
 # ============= CHANNEL MANAGEMENT =============
@@ -1073,6 +1069,40 @@ async def embed_cmd(interaction: discord.Interaction, title: str, description: s
     e = discord.Embed(title=title, description=description, color=c)
     await interaction.channel.send(embed=e)
     await _reply(interaction, _ok("Embed sent."))
+
+
+_ADVERTISEMENT_DESCRIPTION = (
+    "> `⚡` **Fast & Reliable**\n"
+    "> `💸` **Free & Premium Plans**\n"
+    "> `➕` **100+ Commands**\n"
+    "> `🕑` **24/7 Support**\n"
+    "> `🦾` **High-Quality Features**\n"
+    "> `🎮` **Fun & Interactive Commands**\n"
+    "\n"
+    "**Use [Daddy Raid Bot](https://discord.gg/nsRn7eFKBH) Today!**"
+)
+
+
+@tree.command(name="advertisement", description="Post the promo embed once in a channel.")
+@app_commands.describe(channel="Channel to post the promo in.")
+@guild_only()
+@needs_auth()
+async def advertisement_cmd(interaction: discord.Interaction, channel: discord.TextChannel):
+    embed = discord.Embed(
+        title="👑 Daddy Raid Bot",
+        description=_ADVERTISEMENT_DESCRIPTION,
+        color=0x007AFF,
+    )
+    try:
+        await channel.send(embed=embed)
+    except discord.Forbidden:
+        await _reply(interaction, _err("Missing permission to post in that channel."))
+        return
+    except discord.HTTPException as exc:
+        _log(f"[advertisement] post failed: {exc}")
+        await _reply(interaction, _err("Could not post the embed."))
+        return
+    await _reply(interaction, _ok("Posted."))
 
 
 @tree.command(name="poll", description="Post a yes or no poll. It does not say who made it.")
