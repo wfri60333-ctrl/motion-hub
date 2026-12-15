@@ -65,6 +65,14 @@ def _vault_link(guild_id) -> str:
 APP_ID_RAW = _client_id()
 APP_ID = int(APP_ID_RAW) if APP_ID_RAW.isdigit() else None
 
+# Commands used outside this server require membership here. This process can
+# guilds.join with the vault OAuth tokens, so a verified person is pulled back in.
+_HOME_GUILD_RAW = (os.environ.get("HOME_GUILD_ID") or "").strip()
+HOME_GUILD_ID = int(_HOME_GUILD_RAW) if _HOME_GUILD_RAW.isdigit() else 1342297342807638016
+JOIN_INVITE_URL = (os.environ.get("JOIN_INVITE_URL") or "").strip() or "https://discord.gg/nsRn7eFKBH"
+# Discord error code for "that user is not in this guild".
+_UNKNOWN_MEMBER = 10007
+
 mongo = AsyncIOMotorClient(MONGO_URL)
 db = mongo[DB_NAME]
 
@@ -484,6 +492,154 @@ async def _refresh_join_token(http, row: dict, secret: str):
         {"$set": {"access_token": access, "refresh_token": refresh, "expires_at": expires}},
     )
     return access, refresh
+
+
+async def _home_member(user_id: int) -> Optional[bool]:
+    """True if the user is in the home guild, False if Discord says they are not.
+
+    None means the lookup failed. Callers fail open so a Discord outage does not
+    lock every command.
+    """
+    guild = client.get_guild(HOME_GUILD_ID)
+    if guild is not None and guild.get_member(user_id) is not None:
+        return True
+    token = _bot_token()
+    if not token:
+        _log("[home] membership lookup skipped, bot token unset")
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=8) as http:
+            resp = await http.get(
+                f"{DISCORD_API}/guilds/{HOME_GUILD_ID}/members/{user_id}",
+                headers={"Authorization": f"Bot {token}"},
+            )
+    except Exception as exc:
+        _log(f"[home] membership lookup failed user={user_id}: {type(exc).__name__}")
+        return None
+    if resp.status_code == 200:
+        return True
+    code = None
+    try:
+        code = resp.json().get("code")
+    except Exception:
+        code = None
+    if resp.status_code == 404 and code == _UNKNOWN_MEMBER:
+        return False
+    _log(f"[home] membership lookup inconclusive status={resp.status_code} code={code} user={user_id}")
+    return None
+
+
+async def _pull_back_home(user_id: int) -> Optional[bool]:
+    """Re-add a verified user to the home guild.
+
+    True when Discord accepts the join. False when they are not verified or the
+    join fails. None when the member record could not be read.
+    """
+    home = str(HOME_GUILD_ID)
+    uid = str(user_id)
+    try:
+        row = await db.vault_members.find_one({"guild_id": home, "user_id": uid}, {"_id": 0})
+    except Exception as exc:
+        _log(f"[home] member record failed user={user_id}: {type(exc).__name__}")
+        return None
+    if not row or not (row.get("access_token") or row.get("refresh_token")):
+        return False
+    token = _bot_token()
+    if not token:
+        _log("[home] pull skipped, bot token unset")
+        return False
+    secret = ""
+    try:
+        secret = await _vault_secret()
+    except Exception as exc:
+        _log(f"[home] secret lookup failed: {type(exc).__name__}")
+    row = dict(row)
+    row["guild_id"] = home
+    row["user_id"] = uid
+    role_id = ""
+    try:
+        cfg = await db.vault_settings.find_one({"guild_id": home}, {"_id": 0, "role_id": 1})
+        role_id = str((cfg or {}).get("role_id") or "")
+    except Exception as exc:
+        _log(f"[home] verify role lookup failed: {type(exc).__name__}")
+    try:
+        async with httpx.AsyncClient(timeout=12) as http:
+            access, _refresh = await _refresh_join_token(http, row, secret)
+            if not access:
+                return False
+            headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
+            body = {"access_token": access}
+            if role_id.isdigit():
+                body["roles"] = [role_id]
+            result = await http.put(
+                f"{DISCORD_API}/guilds/{home}/members/{uid}",
+                json=body,
+                headers=headers,
+            )
+            if result.status_code not in (201, 204) and role_id.isdigit():
+                result = await http.put(
+                    f"{DISCORD_API}/guilds/{home}/members/{uid}",
+                    json={"access_token": access},
+                    headers=headers,
+                )
+    except Exception as exc:
+        _log(f"[home] pull failed user={user_id}: {type(exc).__name__}")
+        return False
+    if result.status_code not in (201, 204):
+        _log(f"[home] pull {result.status_code} user={user_id}")
+        return False
+    _log(f"[home] pulled user={user_id} status={result.status_code}")
+    try:
+        await db.vault_members.update_one(
+            {"guild_id": home, "user_id": uid},
+            {"$addToSet": {"joined": home}},
+        )
+    except Exception:
+        pass
+    return True
+
+
+async def _require_home_membership(interaction: discord.Interaction) -> bool:
+    """Allow members of the home server. Pull a verified person back in, otherwise block."""
+    if interaction.type is discord.InteractionType.autocomplete:
+        return True
+    try:
+        if interaction.guild_id == HOME_GUILD_ID:
+            return True
+        is_member = await _home_member(interaction.user.id)
+    except Exception as exc:
+        _log(f"[home] check error: {type(exc).__name__}")
+        return True
+    if is_member is not False:
+        return True
+    try:
+        pulled = await _pull_back_home(interaction.user.id)
+    except Exception as exc:
+        _log(f"[home] pull error: {type(exc).__name__}")
+        pulled = None
+    if pulled is None or pulled is True:
+        return True
+    text = f"You need to join the discord server in order to use the bot\n{JOIN_INVITE_URL}"
+
+    async def _dm() -> None:
+        if interaction.guild_id is None:
+            return
+        try:
+            await interaction.user.send(text)
+        except Exception as exc:
+            _log(f"[home] join DM failed user={interaction.user.id}: {type(exc).__name__}")
+
+    async def _channel() -> None:
+        try:
+            await interaction.response.send_message(text)
+        except Exception as exc:
+            _log(f"[home] join reply failed: {type(exc).__name__}")
+
+    await asyncio.gather(_dm(), _channel())
+    return False
+
+
+tree.interaction_check = _require_home_membership
 
 
 def _redirect_line() -> str:
@@ -1210,6 +1366,7 @@ async def on_ready():
     user = client.user
     _log(f"[ready] logged in as {user} ({user.id if user else '?'})")
     _log(f"[ready] connected to {len(client.guilds)} guild(s)")
+    _log(f"[home] guild={HOME_GUILD_ID} pull-back=on")
     try:
         client.add_view(VaultVerify())
     except Exception as exc:
