@@ -3,9 +3,11 @@ Discord Moderation Bot — MOD_CTRL
 50+ slash commands. See COMMAND_LIST in server.py for the full registry.
 """
 import os
+import re
 import sys
 import asyncio
 import logging
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Dict, Deque
 from collections import defaultdict, deque
@@ -393,6 +395,163 @@ async def _home_member(user_id: int) -> Optional[bool]:
     return None
 
 
+# Whole tokens only, after the normalizer below. Short words stay exact so
+# "grape", "therapist", and "scunthorpe" are not blocked. Edit this list, not the matcher.
+BLOCKED_TERMS = (
+    "nigger", "niggers", "nigga", "niggas", "niggaz", "niggah", "nigguh", "niggur", "niglet", "nigglet", "nigg",
+    "chink", "chinks", "gook", "gooks", "spic", "spics", "spick", "kike", "kikes",
+    "wetback", "wetbacks", "beaner", "beaners", "towelhead", "towelheads", "raghead", "ragheads",
+    "coon", "coons", "paki", "pakis", "jap",
+    "faggot", "faggots", "fag", "fags", "phag", "dyke", "dykes", "tranny", "trannies",
+    "retard", "retards", "retarded",
+    "porn", "porno", "pornography", "pron", "hentai", "nsfw", "xxx",
+    "rape", "raped", "rapist", "raping",
+    "cp", "childporn", "pedo", "pedos", "pedophile", "pedophilia", "paedo", "paedophile", "paedophilia",
+    "lolicon", "loli", "shotacon", "shota",
+    "nude", "nudes", "blowjob", "handjob", "cumshot", "cum", "orgasm",
+    "dick", "cock", "pussy", "anal", "whore", "slut",
+    "incest", "bestiality", "zoophilia", "necrophilia",
+)
+
+_BLOCKED_REPLY = (
+    "🚫 **Blocked Content**\n"
+    "Your command was blocked because it contained inappropriate language that goes against "
+    "Discord's Terms of Service and Community Guidelines.\n\n"
+    "In fear of getting the bot and this server taken down, we block inappropriate words like "
+    "slurs, sexual content, and other harmful terms. Content like this can get the bot banned "
+    "from Discord and the server reported or removed.\n\n"
+    "Please rephrase your message and try again. Repeated attempts may be logged. "
+    "Thanks for helping keep the bot and the community safe. 💙"
+)
+
+# 1->i, 3->e, 4/@->a, 0->o, 5/$->s, 7->t
+_LEET = str.maketrans({"1": "i", "3": "e", "4": "a", "@": "a", "0": "o", "5": "s", "$": "s", "7": "t"})
+_OPT_SUBCOMMAND = 1
+_OPT_SUBCOMMAND_GROUP = 2
+_OPT_STRING = 3
+_MODAL_TEXT = 4
+
+
+def _letters(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text).casefold().translate(_LEET)
+    return "".join(ch for ch in text if "a" <= ch <= "z")
+
+
+def _term_pattern(term: str) -> Optional[re.Pattern]:
+    letters = _letters(term)
+    if not letters:
+        return None
+    parts = []
+    index = 0
+    while index < len(letters):
+        end = index + 1
+        while end < len(letters) and letters[end] == letters[index]:
+            end += 1
+        parts.append(f"{letters[index]}{{{end - index},}}")
+        index = end
+    return re.compile("".join(parts))
+
+
+_BLOCK_PATTERNS = tuple(p for p in (_term_pattern(term) for term in BLOCKED_TERMS) if p is not None)
+
+
+def _candidate_tokens(text: str) -> List[str]:
+    """Words, plus a join of single letters so 'n i g g e r' and 'p.o.r.n' are visible."""
+    tokens: List[str] = []
+    run: List[str] = []
+
+    def flush() -> None:
+        if len(run) >= 2:
+            tokens.append("".join(run))
+        run.clear()
+
+    for part in (text or "").split():
+        letters = _letters(part)
+        if not letters:
+            flush()
+            continue
+        if len(letters) == 1:
+            run.append(letters)
+            continue
+        flush()
+        tokens.append(letters)
+    flush()
+    return tokens
+
+
+def _contains_blocked(text: str) -> bool:
+    for token in _candidate_tokens(text):
+        for pattern in _BLOCK_PATTERNS:
+            if pattern.fullmatch(token):
+                return True
+    return False
+
+
+def _collect_strings(nodes, out: List[str], modal: bool = False) -> None:
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            continue
+        kind = node.get("type")
+        if not modal and kind in (_OPT_SUBCOMMAND, _OPT_SUBCOMMAND_GROUP):
+            _collect_strings(node.get("options"), out)
+            continue
+        children = node.get("components")
+        if children:
+            _collect_strings(children, out, modal=True)
+        value = node.get("value")
+        if not isinstance(value, str):
+            continue
+        if kind == _OPT_STRING or (modal and kind == _MODAL_TEXT):
+            out.append(value)
+
+
+def _command_strings(interaction: discord.Interaction) -> List[str]:
+    data = interaction.data or {}
+    if not isinstance(data, dict):
+        return []
+    found: List[str] = []
+    _collect_strings(data.get("options"), found)
+    _collect_strings(data.get("components"), found, modal=True)
+    return found
+
+
+def _command_label(interaction: discord.Interaction) -> str:
+    data = interaction.data if isinstance(interaction.data, dict) else {}
+    name = str(data.get("name") or "")
+    if not name:
+        return "modal"
+    for opt in data.get("options") or []:
+        if isinstance(opt, dict) and opt.get("type") in (_OPT_SUBCOMMAND, _OPT_SUBCOMMAND_GROUP):
+            sub = str(opt.get("name") or "")
+            name = f"{name} {sub}".strip()
+            for nested in opt.get("options") or []:
+                if isinstance(nested, dict) and nested.get("type") == _OPT_SUBCOMMAND:
+                    name = f"{name} {nested.get('name') or ''}".strip()
+            break
+    return name
+
+
+async def _blocked_response(interaction: discord.Interaction, texts: List[str], label: Optional[str] = None) -> bool:
+    """Reply and return True when any text hits the blocklist. The text is never logged."""
+    try:
+        hit = any(_contains_blocked(text) for text in texts)
+    except Exception as exc:
+        _log(f"[filter] check error: {type(exc).__name__}")
+        return False
+    if not hit:
+        return False
+    _log(f"[filter] blocked user={interaction.user.id} command={label or _command_label(interaction)}")
+    try:
+        await _reply(interaction, _BLOCKED_REPLY)
+    except Exception as exc:
+        _log(f"[filter] reply failed: {type(exc).__name__}")
+    return True
+
+
+async def _content_allows(interaction: discord.Interaction) -> bool:
+    return not await _blocked_response(interaction, _command_strings(interaction))
+
+
 async def _require_home_membership(interaction: discord.Interaction) -> bool:
     """Block commands from people who are not in the home server.
 
@@ -401,34 +560,35 @@ async def _require_home_membership(interaction: discord.Interaction) -> bool:
     accepts a token from the same application as the bot calling it, and this
     process is the main bot (1521654504045543578). This service also has no
     DISCORD_CLIENT_SECRET, so those tokens cannot be refreshed here.
+
+    Membership runs first. The word filter runs only after this gate allows
+    the command.
     """
     if interaction.type is discord.InteractionType.autocomplete:
         return True
     try:
-        if interaction.guild_id == HOME_GUILD_ID:
-            return True
-        is_member = await _home_member(interaction.user.id)
+        if interaction.guild_id != HOME_GUILD_ID:
+            is_member = await _home_member(interaction.user.id)
+            if is_member is False:
+                text = f"You need to join the discord server in order to use the bot\n{JOIN_INVITE_URL}"
+
+                async def _dm() -> None:
+                    try:
+                        await interaction.user.send(text)
+                    except Exception as exc:
+                        _log(f"[home] join DM failed user={interaction.user.id}: {type(exc).__name__}")
+
+                async def _channel() -> None:
+                    try:
+                        await _reply(interaction, text, ephemeral=False)
+                    except Exception as exc:
+                        _log(f"[home] join reply failed: {type(exc).__name__}")
+
+                await asyncio.gather(_dm(), _channel())
+                return False
     except Exception as exc:
         _log(f"[home] check error: {type(exc).__name__}")
-        return True
-    if is_member is not False:
-        return True
-    text = f"You need to join the discord server in order to use the bot\n{JOIN_INVITE_URL}"
-
-    async def _dm() -> None:
-        try:
-            await interaction.user.send(text)
-        except Exception as exc:
-            _log(f"[home] join DM failed user={interaction.user.id}: {type(exc).__name__}")
-
-    async def _channel() -> None:
-        try:
-            await _reply(interaction, text, ephemeral=False)
-        except Exception as exc:
-            _log(f"[home] join reply failed: {type(exc).__name__}")
-
-    await asyncio.gather(_dm(), _channel())
-    return False
+    return await _content_allows(interaction)
 
 
 tree.interaction_check = _require_home_membership
@@ -1428,6 +1588,8 @@ class RedeemModal(discord.ui.Modal, title="Redeem Your Key"):
 
     async def on_submit(self, interaction: discord.Interaction):
         key_str = str(self.key_input.value).strip()
+        if await _blocked_response(interaction, [key_str], "redeem"):
+            return
         row = await _find_key(key_str)
         if not row:
             await interaction.response.send_message(_err("Invalid key."), ephemeral=True)
@@ -1469,6 +1631,8 @@ class ResetHwidModal(discord.ui.Modal, title="Reset HWID"):
 
     async def on_submit(self, interaction: discord.Interaction):
         key_str = str(self.key_input.value).strip()
+        if await _blocked_response(interaction, [key_str], "resethwid"):
+            return
         # Hit the backend which enforces the configured cooldown + logs the event
         try:
             async with httpx.AsyncClient(timeout=6) as http:
@@ -2448,7 +2612,10 @@ class DmReplyModal(discord.ui.Modal, title="Reply"):
         self.user_id = str(user_id)
 
     async def on_submit(self, interaction: discord.Interaction):
-        await _deliver_dm(interaction, self.user_id, str(self.text.value).strip(), None)
+        text = str(self.text.value).strip()
+        if await _blocked_response(interaction, [text], "dmreply"):
+            return
+        await _deliver_dm(interaction, self.user_id, text, None)
 
 
 async def _deliver_dm(interaction: discord.Interaction, user_id: str, text: str, attachment):
@@ -3226,7 +3393,10 @@ class ReplyModal(discord.ui.Modal, title="Reply"):
         self.target_channel = message.channel.id
 
     async def on_submit(self, interaction: discord.Interaction):
-        await _post_quiet(interaction, str(self.text.value).strip(), self.target_channel, None, self.target_message)
+        text = str(self.text.value).strip()
+        if await _blocked_response(interaction, [text], "reply"):
+            return
+        await _post_quiet(interaction, text, self.target_channel, None, self.target_message)
 
 
 @tree.context_menu(name="Reply")
