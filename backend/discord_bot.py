@@ -30,6 +30,13 @@ BOT_API_URL = os.environ.get("BOT_API_URL", "http://localhost:8001").rstrip("/")
 MONGO_URL = os.environ.get("MONGO_URL", "mongodb://localhost:27017")
 DB_NAME = os.environ.get("DB_NAME", "test_database")
 
+# Motion Hub. Commands used outside this server require membership here.
+_HOME_GUILD_RAW = (os.environ.get("HOME_GUILD_ID") or "").strip()
+HOME_GUILD_ID = int(_HOME_GUILD_RAW) if _HOME_GUILD_RAW.isdigit() else 1342297342807638016
+JOIN_INVITE_URL = (os.environ.get("JOIN_INVITE_URL") or "").strip() or "https://discord.gg/nsRn7eFKBH"
+# Discord error code for "that user is not in this guild".
+_UNKNOWN_MEMBER = 10007
+
 # When running standalone (on bot-hosting.net etc.), the backend is unreachable
 STANDALONE = os.environ.get("STANDALONE", "").lower() in ("1", "true", "yes")
 
@@ -350,6 +357,73 @@ async def on_message_delete(message: discord.Message):
 # ============= CHECKS (app_commands.check pattern) =============
 class GuildOnlyFail(app_commands.CheckFailure): pass
 class AuthFail(app_commands.CheckFailure): pass
+
+
+async def _home_member(user_id: int) -> Optional[bool]:
+    """True if the user is in the home guild, False if Discord says they are not.
+
+    None means the lookup failed. Callers fail open so a Discord outage does not
+    lock every command.
+    """
+    guild = client.get_guild(HOME_GUILD_ID)
+    if guild is not None and guild.get_member(user_id) is not None:
+        return True
+    if not TOKEN:
+        _log("[home] membership lookup skipped, bot token unset")
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=8) as http:
+            resp = await http.get(
+                f"https://discord.com/api/v10/guilds/{HOME_GUILD_ID}/members/{user_id}",
+                headers={"Authorization": f"Bot {TOKEN}"},
+            )
+    except Exception as exc:
+        _log(f"[home] membership lookup failed user={user_id}: {type(exc).__name__}")
+        return None
+    if resp.status_code == 200:
+        return True
+    code = None
+    try:
+        code = resp.json().get("code")
+    except Exception:
+        code = None
+    if resp.status_code == 404 and code == _UNKNOWN_MEMBER:
+        return False
+    _log(f"[home] membership lookup inconclusive status={resp.status_code} code={code} user={user_id}")
+    return None
+
+
+async def _require_home_membership(interaction: discord.Interaction) -> bool:
+    """Block commands from people who are not in the home server.
+
+    Pull-back is intentionally not attempted. vault_members access tokens were
+    issued to the vault application (1582267347421364258). guilds.join only
+    accepts a token from the same application as the bot calling it, and this
+    process is the main bot (1521654504045543578). This service also has no
+    DISCORD_CLIENT_SECRET, so those tokens cannot be refreshed here.
+    """
+    if interaction.type is discord.InteractionType.autocomplete:
+        return True
+    try:
+        if interaction.guild_id == HOME_GUILD_ID:
+            return True
+        is_member = await _home_member(interaction.user.id)
+    except Exception as exc:
+        _log(f"[home] check error: {type(exc).__name__}")
+        return True
+    if is_member is not False:
+        return True
+    try:
+        await _reply(
+            interaction,
+            f"You need to join the discord server in order to use the bot\n{JOIN_INVITE_URL}",
+        )
+    except Exception as exc:
+        _log(f"[home] join reply failed: {type(exc).__name__}")
+    return False
+
+
+tree.interaction_check = _require_home_membership
 
 
 def guild_only():
@@ -4680,6 +4754,7 @@ async def main():
         _log("[fatal] DISCORD_BOT_TOKEN not set")
         sys.exit(2)
     _log(f"[boot] starting Discord bot, app_id={APP_ID}, allowed_role_ids={ALLOWED_ROLE_IDS}")
+    _log(f"[home] guild={HOME_GUILD_ID} pull-back=off")
     async with client:
         asyncio.create_task(_heartbeat_loop())
         await client.start(TOKEN)
