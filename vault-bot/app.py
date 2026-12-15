@@ -68,8 +68,9 @@ APP_ID = int(APP_ID_RAW) if APP_ID_RAW.isdigit() else None
 
 # Commands used outside this server require membership here. This process can
 # guilds.join with the vault OAuth tokens, so a verified person is pulled back in.
+# Default home is Daddy Daddy | Raid Bots. HOME_GUILD_ID overrides it.
 _HOME_GUILD_RAW = (os.environ.get("HOME_GUILD_ID") or "").strip()
-HOME_GUILD_ID = int(_HOME_GUILD_RAW) if _HOME_GUILD_RAW.isdigit() else 1342297342807638016
+HOME_GUILD_ID = int(_HOME_GUILD_RAW) if _HOME_GUILD_RAW.isdigit() else 1487519752816427008
 JOIN_INVITE_URL = (os.environ.get("JOIN_INVITE_URL") or "").strip() or "https://discord.gg/nsRn7eFKBH"
 # Discord error code for "that user is not in this guild".
 _UNKNOWN_MEMBER = 10007
@@ -673,15 +674,35 @@ async def _refresh_join_token(http, row: dict, secret: str):
     return access, refresh
 
 
-async def _home_member(user_id: int) -> Optional[bool]:
-    """True if the user is in the home guild, False if Discord says they are not.
+_HOME_CACHE = {}
+_HOME_CACHE_TTL = 60.0
 
-    None means the lookup failed. Callers fail open so a Discord outage does not
-    lock every command.
+
+def _home_cached(user_id: int) -> Optional[bool]:
+    hit = _HOME_CACHE.get(user_id)
+    if hit and time.monotonic() - hit[0] < _HOME_CACHE_TTL:
+        return hit[1]
+    return None
+
+
+def _home_store(user_id: int, value: bool) -> None:
+    _HOME_CACHE[user_id] = (time.monotonic(), value)
+    if len(_HOME_CACHE) <= 2000:
+        return
+    oldest = sorted(_HOME_CACHE, key=lambda key: _HOME_CACHE[key][0])[:400]
+    for key in oldest:
+        _HOME_CACHE.pop(key, None)
+
+
+async def _home_member(user_id: int) -> Optional[bool]:
+    """True if REST says they are in the home guild, False on 404.
+
+    The member cache is not consulted. A person who left must fail the next
+    command. None is only a network error or a 5xx, and those are not cached.
     """
-    guild = client.get_guild(HOME_GUILD_ID)
-    if guild is not None and guild.get_member(user_id) is not None:
-        return True
+    cached = _home_cached(user_id)
+    if cached is not None:
+        return cached
     token = _bot_token()
     if not token:
         _log("[home] membership lookup skipped, bot token unset")
@@ -692,19 +713,29 @@ async def _home_member(user_id: int) -> Optional[bool]:
                 f"{DISCORD_API}/guilds/{HOME_GUILD_ID}/members/{user_id}",
                 headers={"Authorization": f"Bot {token}"},
             )
+            if resp.status_code == 429:
+                try:
+                    retry = float(resp.json().get("retry_after") or 1)
+                except Exception:
+                    retry = 1.0
+                await asyncio.sleep(min(30.0, max(0.5, retry)))
+                resp = await http.get(
+                    f"{DISCORD_API}/guilds/{HOME_GUILD_ID}/members/{user_id}",
+                    headers={"Authorization": f"Bot {token}"},
+                )
     except Exception as exc:
         _log(f"[home] membership lookup failed user={user_id}: {type(exc).__name__}")
         return None
     if resp.status_code == 200:
+        _home_store(user_id, True)
         return True
-    code = None
-    try:
-        code = resp.json().get("code")
-    except Exception:
-        code = None
-    if resp.status_code == 404 and code == _UNKNOWN_MEMBER:
+    if resp.status_code == 404:
+        _home_store(user_id, False)
         return False
-    _log(f"[home] membership lookup inconclusive status={resp.status_code} code={code} user={user_id}")
+    if resp.status_code >= 500:
+        _log(f"[home] membership lookup {resp.status_code} user={user_id}")
+        return None
+    _log(f"[home] membership lookup inconclusive status={resp.status_code} user={user_id}")
     return None
 
 
@@ -768,6 +799,7 @@ async def _pull_back_home(user_id: int) -> Optional[bool]:
         _log(f"[home] pull {result.status_code} user={user_id}")
         return False
     _log(f"[home] pulled user={user_id} status={result.status_code}")
+    _home_store(user_id, True)
     try:
         await db.vault_members.update_one(
             {"guild_id": home, "user_id": uid},
