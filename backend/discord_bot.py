@@ -309,6 +309,7 @@ async def _sync_commands():
             "panel", "whitelist", "revoke", "resethwid", "forceresethwid", "unlockkey", "perms", "keyinfo", "obfuscate",
             "eightball", "roast", "rate", "ship", "coinflip", "rps", "joke", "compliment", "wyr", "fortune",
             "choose", "mock", "reverse", "emojify", "password", "stamp",
+            "vault",
         }
         for cmd in list(tree.get_commands()):
             if cmd.name.lower() in drop:
