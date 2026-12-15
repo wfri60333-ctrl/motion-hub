@@ -1,8 +1,8 @@
 """Vault bot: Discord /vault plus the OAuth pages that back the verify link.
 
 One process. Uvicorn serves HTTP, and startup connects the Discord client in
-the background. Command sync runs once, from on_ready, and publishes only this
-application's vault command.
+the background. Command sync runs once, from on_ready, and publishes this
+application's vault, premiumpanel, and ticket commands.
 """
 import asyncio
 import logging
@@ -630,18 +630,283 @@ async def vault_pull_cmd(interaction: discord.Interaction, server_id: Optional[s
     task.add_done_callback(_PULLS.discard)
 
 
+# EDIT PERKS HERE. Placeholder lines the server owner can change.
+PREMIUM_PERKS = (
+    "Access to premium-only commands",
+    "Higher limits on existing commands",
+    "Priority support",
+)
+
+_PUBLISHED_COMMANDS = {"vault", "premiumpanel", "ticket"}
+_TICKET_TOPIC = "premium-ticket"
+_TICKET_OPEN_LOCKS = {}
+
+
+def _ticket_open_lock(guild_id: int, user_id: int) -> asyncio.Lock:
+    key = (guild_id, user_id)
+    lock = _TICKET_OPEN_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _TICKET_OPEN_LOCKS[key] = lock
+    return lock
+
+
+def _premium_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="Premium",
+        description="\n".join(f"• {line}" for line in PREMIUM_PERKS),
+        color=0xF1C40F,
+    )
+    embed.add_field(
+        name="How do I get Premium?",
+        value="Make a ticket to buy or boost 2 times.",
+        inline=False,
+    )
+    return embed
+
+
+def _ticket_slug(username: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (username or "").lower()).strip("-")
+    return (slug or "user")[:80]
+
+
+def _ticket_channel_name(username: str, taken: set, user_id: int) -> str:
+    base = f"ticket-{_ticket_slug(username)}"[:100]
+    if base not in taken:
+        return base
+    suffix = f"-{str(user_id)[-4:]}"
+    candidate = f"{base[:100 - len(suffix)].rstrip('-')}{suffix}"
+    if candidate not in taken:
+        return candidate
+    suffix = f"-{user_id}"
+    return f"{base[:100 - len(suffix)].rstrip('-')}{suffix}"[:100]
+
+
+def _ticket_topic(user_id: int) -> str:
+    return f"{_TICKET_TOPIC} opener:{user_id}"
+
+
+def _ticket_opener_id(channel) -> Optional[int]:
+    topic = (getattr(channel, "topic", None) or "").strip()
+    match = re.fullmatch(rf"{re.escape(_TICKET_TOPIC)} opener:(\d+)", topic)
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def _is_ticket_channel(channel) -> bool:
+    return isinstance(channel, discord.TextChannel) and _ticket_opener_id(channel) is not None
+
+
+def _find_open_ticket(guild: discord.Guild, user_id: int) -> Optional[discord.TextChannel]:
+    for channel in guild.text_channels:
+        if _ticket_opener_id(channel) == user_id:
+            return channel
+    return None
+
+
+def _staff_ticket_roles(guild: discord.Guild) -> list:
+    roles = []
+    for role in guild.roles:
+        if role.is_default():
+            continue
+        perms = role.permissions
+        if perms.administrator or perms.manage_guild:
+            roles.append(role)
+    return roles
+
+
+async def _bot_member(guild: discord.Guild) -> Optional[discord.Member]:
+    me = guild.me
+    if me is not None:
+        return me
+    user = client.user
+    if user is None:
+        return None
+    try:
+        return await guild.fetch_member(user.id)
+    except Exception:
+        return None
+
+
+def _ticket_speak() -> discord.PermissionOverwrite:
+    return discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+
+
+async def _ticket_overwrites(guild: discord.Guild, member: discord.Member) -> dict:
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        member: _ticket_speak(),
+    }
+    for role in _staff_ticket_roles(guild)[:90]:
+        overwrites[role] = _ticket_speak()
+    me = await _bot_member(guild)
+    if me is not None and me not in overwrites:
+        overwrites[me] = discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            read_message_history=True,
+            manage_channels=True,
+        )
+    return overwrites
+
+
+async def _tickets_category(guild: discord.Guild) -> discord.CategoryChannel:
+    for category in guild.categories:
+        if category.name == "Tickets":
+            return category
+    overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False)}
+    for role in _staff_ticket_roles(guild)[:90]:
+        overwrites[role] = _ticket_speak()
+    me = await _bot_member(guild)
+    if me is not None:
+        overwrites[me] = discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            read_message_history=True,
+            manage_channels=True,
+        )
+    return await guild.create_category(name="Tickets", overwrites=overwrites, reason="Premium tickets")
+
+
+async def _create_ticket(guild: discord.Guild, member: discord.Member) -> discord.TextChannel:
+    category = await _tickets_category(guild)
+    taken = {channel.name for channel in guild.channels}
+    name = _ticket_channel_name(member.name, taken, member.id)
+    channel = await guild.create_text_channel(
+        name=name,
+        category=category,
+        overwrites=await _ticket_overwrites(guild, member),
+        topic=_ticket_topic(member.id),
+        reason=f"Premium ticket for {member}",
+    )
+    try:
+        await channel.send(f"{member.mention} this is your ticket. Say if you want to buy Premium or you boosted twice.")
+    except discord.HTTPException as exc:
+        _log(f"[ticket] welcome failed: {exc}")
+    return channel
+
+
+class PremiumTicketView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Make a Ticket", style=discord.ButtonStyle.primary, custom_id="premium:ticket")
+    async def make_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this in a server.", ephemeral=True)
+            return
+        member = interaction.user if isinstance(interaction.user, discord.Member) else interaction.guild.get_member(interaction.user.id)
+        if member is None:
+            try:
+                member = await interaction.guild.fetch_member(interaction.user.id)
+            except Exception:
+                member = None
+        if member is None:
+            await interaction.response.send_message("I can't see you in this server.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        async with _ticket_open_lock(interaction.guild.id, member.id):
+            existing = _find_open_ticket(interaction.guild, member.id)
+            if existing is not None:
+                await interaction.followup.send(f"You already have a ticket: {existing.mention}", ephemeral=True)
+                return
+            try:
+                channel = await _create_ticket(interaction.guild, member)
+            except discord.Forbidden:
+                await interaction.followup.send("I need Manage Channels to open a ticket.", ephemeral=True)
+                return
+            except Exception as exc:
+                _log(f"[ticket] {exc}")
+                await interaction.followup.send("I couldn't open a ticket.", ephemeral=True)
+                return
+            await interaction.followup.send(f"Your ticket is {channel.mention}.", ephemeral=True)
+
+
+@tree.command(name="premiumpanel", description="Post the Premium panel in this channel.")
+async def premiumpanel_cmd(interaction: discord.Interaction):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    channel = interaction.channel
+    if channel is None or not hasattr(channel, "send"):
+        await interaction.response.send_message("Use this in a text channel.", ephemeral=True)
+        return
+    try:
+        await channel.send(embed=_premium_embed(), view=PremiumTicketView())
+    except discord.Forbidden:
+        await interaction.response.send_message("I need Send Messages in this channel.", ephemeral=True)
+        return
+    except discord.HTTPException as exc:
+        _log(f"[premiumpanel] {exc}")
+        await interaction.response.send_message("I couldn't post the Premium panel.", ephemeral=True)
+        return
+    await interaction.response.send_message("Premium panel posted.", ephemeral=True)
+
+
+ticket_group = app_commands.Group(name="ticket", description="Manage premium tickets.")
+
+
+@ticket_group.command(name="close", description="Delete the ticket channel you are in.")
+async def ticket_close_cmd(interaction: discord.Interaction):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    channel = interaction.channel
+    if not _is_ticket_channel(channel):
+        await interaction.response.send_message("Use this inside a ticket channel.", ephemeral=True)
+        return
+    await interaction.response.send_message("Closing this ticket.", ephemeral=True)
+    try:
+        await channel.delete(reason=f"Ticket closed by {interaction.user}")
+    except discord.Forbidden:
+        await interaction.followup.send("I need Manage Channels to delete this ticket.", ephemeral=True)
+    except discord.HTTPException as exc:
+        _log(f"[ticket-close] {exc}")
+        await interaction.followup.send("I couldn't delete this ticket.", ephemeral=True)
+
+
+@ticket_group.command(name="add", description="Let another member see this ticket.")
+@app_commands.describe(user="The member who should be able to view and send messages.")
+async def ticket_add_cmd(interaction: discord.Interaction, user: discord.Member):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    channel = interaction.channel
+    if not _is_ticket_channel(channel):
+        await interaction.response.send_message("Use this inside a ticket channel.", ephemeral=True)
+        return
+    try:
+        await channel.set_permissions(
+            user,
+            view_channel=True,
+            send_messages=True,
+            read_message_history=True,
+            reason=f"Added to ticket by {interaction.user}",
+        )
+    except discord.Forbidden:
+        await interaction.response.send_message("I need Manage Channels to add them.", ephemeral=True)
+        return
+    except discord.HTTPException as exc:
+        _log(f"[ticket-add] {exc}")
+        await interaction.response.send_message("I couldn't add them to this ticket.", ephemeral=True)
+        return
+    await interaction.response.send_message(f"Added {user.mention} to this ticket.", ephemeral=True)
+
+
 tree.add_command(vault_group)
+tree.add_command(ticket_group)
 
 
 async def _sync_commands():
-    """Publish this application's command tree once. The tree contains vault only."""
+    """Publish this application's command tree once."""
     global _SYNCED
     if _SYNCED:
         return
     _SYNCED = True
     try:
         for cmd in list(tree.get_commands()):
-            if cmd.name.lower() != "vault":
+            if cmd.name.lower() not in _PUBLISHED_COMMANDS:
                 tree.remove_command(cmd.name, type=getattr(cmd, "type", discord.AppCommandType.chat_input))
                 _log(f"[sync] removed unexpected command {cmd.name}")
         synced = await tree.sync()
@@ -661,6 +926,10 @@ async def on_ready():
         client.add_view(VaultVerify())
     except Exception as exc:
         _log(f"[vault-view] failed: {exc}")
+    try:
+        client.add_view(PremiumTicketView())
+    except Exception as exc:
+        _log(f"[premium-view] failed: {exc}")
     try:
         asyncio.create_task(_sync_commands())
     except Exception as exc:

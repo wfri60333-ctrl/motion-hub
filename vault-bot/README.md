@@ -1,6 +1,6 @@
 # Vault bot
 
-Private Discord bot that serves only the `/vault` command group, plus the OAuth pages behind the verify link. It is a separate application from Daddy Daddy Bot Bot. This process syncs commands once on ready, and the tree contains `vault` only, so that sync updates this application.
+Private Discord bot that serves the `/vault` command group, the Premium panel, and ticket commands, plus the OAuth pages behind the verify link. It is a separate application from Daddy Daddy Bot Bot. This process syncs commands once on ready, and the tree contains `vault`, `premiumpanel`, and `ticket`.
 
 Backups, verify settings, and authorized members are stored in the same MongoDB database as `mod-ctrl-backend`.
 
@@ -67,3 +67,5 @@ A free Render instance sleeps after idle time, and the Discord gateway drops wit
 ## Commands
 
 `/vault backup`, `list`, `restore`, `secret`, `verify`, `link`, `members`, `pull`. Staff commands need Manage Server. `/vault secret` is limited to the bot owner.
+
+`/premiumpanel` posts the Premium panel in the current channel. Perk lines live in `PREMIUM_PERKS` in `app.py` (`# EDIT PERKS HERE.`). `/ticket close` deletes the ticket channel you are in. `/ticket add` lets another member view and send in that ticket. Those need Manage Server too. The Make a Ticket button is a persistent view (`premium:ticket`) registered on ready.
