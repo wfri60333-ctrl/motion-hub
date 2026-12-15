@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -98,6 +99,152 @@ def _vault_staff(interaction: discord.Interaction) -> bool:
     member = interaction.user
     perms = getattr(member, "guild_permissions", None)
     return bool(perms and (perms.manage_guild or perms.administrator))
+
+
+_VAULT_BLURPLE = 0x5865F2
+_VAULT_GREEN = 0x57F287
+_VAULT_YELLOW = 0xFEE75C
+_VAULT_RED = 0xED4245
+_PRESENCE = {}
+_PRESENCE_TTL = 60.0
+
+
+def _brand_embed(guild, title: str, description: str = "", color: int = _VAULT_BLURPLE) -> discord.Embed:
+    embed = discord.Embed(title=title, description=description or None, color=color, timestamp=datetime.now(timezone.utc))
+    user = client.user
+    name = user.name if user else "Vault"
+    icon = user.display_avatar.url if user else None
+    embed.set_author(name=name, icon_url=icon)
+    if guild is not None and getattr(guild, "icon", None):
+        embed.set_thumbnail(url=guild.icon.url)
+    embed.set_footer(text=name, icon_url=icon)
+    return embed
+
+
+def _safe_name(name) -> str:
+    cleaned = re.sub(r"[\r\n`*]", "", str(name or "")).strip()
+    return cleaned[:80] or "Member"
+
+
+def _parse_ids(text: str) -> list:
+    return list(dict.fromkeys(re.findall(r"\d{15,22}", text or "")))
+
+
+def _verified_unix(row) -> Optional[int]:
+    raw = (row or {}).get("verified_at")
+    if isinstance(raw, (int, float)) and raw > 0:
+        return int(raw)
+    return None
+
+
+def _when_text(row) -> str:
+    unix = _verified_unix(row)
+    if unix is None:
+        return "unknown"
+    return f"<t:{unix}:R>"
+
+
+def _token_state(row) -> str:
+    access = (row or {}).get("access_token") or ""
+    refresh = (row or {}).get("refresh_token") or ""
+    try:
+        expires = float((row or {}).get("expires_at") or 0)
+    except (TypeError, ValueError):
+        expires = 0
+    if access and expires > datetime.now(timezone.utc).timestamp():
+        return "valid"
+    if access or refresh:
+        return "expired"
+    return "none"
+
+
+def _progress_bar(done: int, total: int, width: int = 14) -> str:
+    if total <= 0:
+        return "░" * width
+    filled = max(0, min(width, int(round(width * done / total))))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _cache_presence(guild_id: str, user_id: str, value: Optional[bool]) -> None:
+    _PRESENCE[(str(guild_id), str(user_id))] = (time.monotonic(), value)
+    if len(_PRESENCE) <= 2000:
+        return
+    oldest = sorted(_PRESENCE, key=lambda key: _PRESENCE[key][0])[:400]
+    for key in oldest:
+        _PRESENCE.pop(key, None)
+
+
+async def _member_in_guild(guild_id: str, user_id: str, http=None) -> Optional[bool]:
+    guild_id = str(guild_id)
+    user_id = str(user_id)
+    if not user_id.isdigit():
+        return None
+    cached = _PRESENCE.get((guild_id, user_id))
+    if cached and time.monotonic() - cached[0] < _PRESENCE_TTL:
+        return cached[1]
+    guild = client.get_guild(int(guild_id)) if guild_id.isdigit() else None
+    if guild is not None and guild.get_member(int(user_id)) is not None:
+        _cache_presence(guild_id, user_id, True)
+        return True
+    token = _bot_token()
+    if not token:
+        return None
+
+    async def _lookup(client_http) -> Optional[bool]:
+        try:
+            resp = await client_http.get(
+                f"{DISCORD_API}/guilds/{guild_id}/members/{user_id}",
+                headers={"Authorization": f"Bot {token}"},
+            )
+        except Exception as exc:
+            _log(f"[vault] member lookup failed: {type(exc).__name__}")
+            return None
+        if resp.status_code == 429:
+            try:
+                retry = float(resp.json().get("retry_after") or 1)
+            except Exception:
+                retry = 1.0
+            await asyncio.sleep(min(30.0, max(0.5, retry)))
+            try:
+                resp = await client_http.get(
+                    f"{DISCORD_API}/guilds/{guild_id}/members/{user_id}",
+                    headers={"Authorization": f"Bot {token}"},
+                )
+            except Exception as exc:
+                _log(f"[vault] member lookup failed: {type(exc).__name__}")
+                return None
+        if resp.status_code == 200:
+            _cache_presence(guild_id, user_id, True)
+            return True
+        if resp.status_code == 404:
+            code = None
+            try:
+                code = resp.json().get("code")
+            except Exception:
+                code = None
+            if code == _UNKNOWN_MEMBER:
+                _cache_presence(guild_id, user_id, False)
+                return False
+        return None
+
+    if http is not None:
+        return await _lookup(http)
+    async with httpx.AsyncClient(timeout=8) as owned:
+        return await _lookup(owned)
+
+
+async def _presence_many(guild_id: str, user_ids) -> dict:
+    unique = list(dict.fromkeys(str(user_id) for user_id in user_ids if str(user_id or "").isdigit()))
+    found = {}
+    semaphore = asyncio.Semaphore(4)
+
+    async with httpx.AsyncClient(timeout=8) as http:
+        async def _one(user_id: str) -> None:
+            async with semaphore:
+                found[user_id] = await _member_in_guild(guild_id, user_id, http)
+
+        await asyncio.gather(*(_one(user_id) for user_id in unique))
+    return found
 
 
 def _channel_kind(channel) -> Optional[str]:
@@ -333,12 +480,20 @@ class VaultVerify(discord.ui.View):
             await interaction.response.send_message("Move my role above the verify role.", ephemeral=True)
             return
         await _drop_unverified(member, doc, role.id)
+        now = datetime.now(timezone.utc)
         await db.vault_members.update_one(
             {"guild_id": str(interaction.guild.id), "user_id": str(member.id)},
-            {"$set": {"name": str(member), "at": datetime.now(timezone.utc).isoformat()}},
+            {"$set": {
+                "name": str(member),
+                "at": now.isoformat(),
+                "verified_at": int(now.timestamp()),
+            }},
             upsert=True,
         )
-        await interaction.response.send_message("You are verified.", ephemeral=True)
+        await interaction.response.send_message(
+            embed=_brand_embed(interaction.guild, "✅ Verified", "You are verified.", _VAULT_GREEN),
+            ephemeral=True,
+        )
 
 
 class VaultRestoreView(discord.ui.View):
@@ -374,7 +529,7 @@ class VaultRestoreView(discord.ui.View):
 
 vault_group = app_commands.Group(
     name="vault",
-    description="Back up a server, verify members, and invite them back.",
+    description="Back up a server, verify members, and bring them back.",
 )
 
 
@@ -394,14 +549,16 @@ async def vault_backup_cmd(interaction: discord.Interaction):
     ).sort("created_at", -1).to_list(20)
     for old in saved[8:]:
         await db.vault_backups.delete_one({"id": old["id"]})
-    await interaction.followup.send(
-        f"Saved **{interaction.guild.name}**.\n{len(doc['roles'])} roles, {len(doc['categories'])} categories, {len(doc['channels'])} channels.\nServer ID: `{interaction.guild.id}`",
-        ephemeral=True,
-    )
+    embed = _brand_embed(interaction.guild, "💾 Backup saved", f"**{interaction.guild.name}** is stored.", _VAULT_GREEN)
+    embed.add_field(name="Roles", value=str(len(doc["roles"])), inline=True)
+    embed.add_field(name="Categories", value=str(len(doc["categories"])), inline=True)
+    embed.add_field(name="Channels", value=str(len(doc["channels"])), inline=True)
+    embed.add_field(name="Server ID", value=f"`{interaction.guild.id}`", inline=False)
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
-@vault_group.command(name="list", description="Show saved backups for this server.")
-async def vault_list_cmd(interaction: discord.Interaction):
+@vault_group.command(name="backups", description="Show saved backups for this server.")
+async def vault_backups_cmd(interaction: discord.Interaction):
     if interaction.guild is None or not _vault_staff(interaction):
         await interaction.response.send_message("You need Manage Server.", ephemeral=True)
         return
@@ -410,13 +567,19 @@ async def vault_list_cmd(interaction: discord.Interaction):
         {"_id": 0, "created_at": 1, "roles": 1, "channels": 1},
     ).sort("created_at", -1).to_list(8)
     if not rows:
-        await interaction.response.send_message("No backups yet. Use /vault backup.", ephemeral=True)
+        await interaction.response.send_message(
+            embed=_brand_embed(interaction.guild, "💾 Backups", "No backups yet. Use `/vault backup`.", _VAULT_YELLOW),
+            ephemeral=True,
+        )
         return
     lines = []
     for index, row in enumerate(rows, start=1):
         when = (row.get("created_at") or "")[:16].replace("T", " ")
         lines.append(f"**{index}.** {when} · {len(row.get('roles') or [])} roles · {len(row.get('channels') or [])} channels")
-    await interaction.response.send_message("\n".join(lines), ephemeral=True)
+    await interaction.response.send_message(
+        embed=_brand_embed(interaction.guild, "💾 Backups", "\n".join(lines)),
+        ephemeral=True,
+    )
 
 
 @vault_group.command(name="restore", description="Add the saved roles and channels back. It does not delete what is already here.")
@@ -436,11 +599,13 @@ async def vault_restore_cmd(interaction: discord.Interaction, number: Optional[a
     view = VaultRestoreView(rows[pick]["id"])
     view.owner_id = interaction.user.id
     when = (rows[pick].get("created_at") or "")[:16].replace("T", " ")
-    await interaction.response.send_message(
-        f"Restore the {when} backup into **{interaction.guild.name}**? Nothing already here gets deleted.",
-        view=view,
-        ephemeral=True,
+    embed = _brand_embed(
+        interaction.guild,
+        "♻️ Restore backup",
+        f"Restore the **{when}** backup into **{interaction.guild.name}**?\nNothing already here gets deleted.",
+        _VAULT_YELLOW,
     )
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
 async def _vault_secret() -> str:
@@ -452,13 +617,16 @@ async def _vault_secret() -> str:
 
 
 async def _post_verify_link(channel, guild_id):
-    embed = discord.Embed(
-        title="Verify",
-        description="Press Verify, then press Authorize.\nThis will give you the verified role and more access to the server, and help you stay in the server if anything happens.",
-        color=0x57F287,
+    guild = getattr(channel, "guild", None)
+    embed = _brand_embed(
+        guild,
+        "✅ Verify",
+        "Press **Verify**, then **Authorize**.\nYou get the verified role, more of the server, and a way back in if you leave.",
+        _VAULT_GREEN,
     )
+    embed.add_field(name="🛡️ What this does", value="Discord asks you to authorize this bot. That is what lets staff bring you back.", inline=False)
     view = discord.ui.View()
-    view.add_item(discord.ui.Button(label="Verify", url=_vault_link(guild_id)))
+    view.add_item(discord.ui.Button(label="Verify", url=_vault_link(guild_id), emoji="✅"))
     await channel.send(embed=embed, view=view)
 
 
@@ -744,7 +912,10 @@ async def vault_link_cmd(interaction: discord.Interaction):
     except discord.Forbidden:
         await interaction.response.send_message("I need Send Messages in this channel.", ephemeral=True)
         return
-    await interaction.response.send_message("Verify link posted. Only you can see this.", ephemeral=True)
+    await interaction.response.send_message(
+        embed=_brand_embed(interaction.guild, "✅ Verify link posted", "The Authorize button is in this channel.", _VAULT_GREEN),
+        ephemeral=True,
+    )
 
 
 @vault_group.command(name="members", description="See who authorized the bot, and who can be added back.")
@@ -756,111 +927,697 @@ async def vault_members_cmd(interaction: discord.Interaction, server_id: Optiona
     gid = re.sub(r"\D", "", server_id or "") or str(interaction.guild.id)
     rows = await db.vault_members.find(
         {"guild_id": gid},
-        {"_id": 0, "name": 1, "user_id": 1, "refresh_token": 1},
-    ).sort("at", -1).to_list(20)
+        {"_id": 0, "name": 1, "user_id": 1, "refresh_token": 1, "access_token": 1, "expires_at": 1},
+    ).sort("at", -1).to_list(10)
     count = await db.vault_members.count_documents({"guild_id": gid})
     ready = await db.vault_members.count_documents({"guild_id": gid, "refresh_token": {"$nin": ["", None]}})
     if not rows:
-        await interaction.response.send_message("Nobody has authorized for that server.", ephemeral=True)
+        await interaction.response.send_message(
+            embed=_brand_embed(interaction.guild, "👥 Verified members", "Nobody has authorized for that server.", _VAULT_YELLOW),
+            ephemeral=True,
+        )
         return
     lines = []
     for row in rows:
-        mark = "can be added" if row.get("refresh_token") else "not authorized"
-        lines.append(f"{row.get('name') or 'user'} · `{row.get('user_id')}` · {mark}")
-    extra = f"\n+{count - len(rows)} more" if count > len(rows) else ""
-    await interaction.response.send_message(
-        f"**{count} verified · {ready} can be force-added**\n" + "\n".join(lines) + extra,
-        ephemeral=True,
+        state = _token_state(row)
+        mark = "🟢 Can be added" if state == "valid" or row.get("refresh_token") else "🔴 Not authorized"
+        lines.append(f"**{_safe_name(row.get('name'))}** · `{row.get('user_id')}` · {mark}")
+    extra = f"\n\n+{count - len(rows)} more. Use `/vault list` for the full pages." if count > len(rows) else ""
+    embed = _brand_embed(interaction.guild, "👥 Verified members", "\n".join(lines) + extra)
+    embed.add_field(name="Total", value=str(count), inline=True)
+    embed.add_field(name="Can be added", value=str(ready), inline=True)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+async def _guild_rows(guild_id, limit: int = 500) -> list:
+    return await db.vault_members.find({"guild_id": str(guild_id)}, {"_id": 0}).sort("verified_at", -1).to_list(limit)
+
+
+async def _records_for(guild_id, user_ids) -> list:
+    ids = [str(user_id) for user_id in user_ids if str(user_id).isdigit()]
+    if not ids:
+        return []
+    return await db.vault_members.find(
+        {"guild_id": str(guild_id), "user_id": {"$in": ids}},
+        {"_id": 0},
+    ).to_list(len(ids))
+
+
+def _filter_recent(rows, days: int) -> list:
+    if not days:
+        return list(rows)
+    cutoff = datetime.now(timezone.utc).timestamp() - days * 86400
+    return [row for row in rows if (_verified_unix(row) or 0) >= cutoff]
+
+
+def _name_lines(rows, limit: int = 12) -> str:
+    lines = [f"**{_safe_name(row.get('name'))}** · `{row.get('user_id')}`" for row in rows[:limit]]
+    if len(rows) > limit:
+        lines.append(f"…and {len(rows) - limit} more")
+    return "\n".join(lines) or "Nobody."
+
+
+async def _split_absent(guild_id, rows) -> tuple:
+    presence = await _presence_many(guild_id, [row.get("user_id") for row in rows])
+    absent = []
+    skipped = 0
+    for row in rows:
+        if str(row.get("guild_id") or guild_id) != str(guild_id):
+            skipped += 1
+            continue
+        state = presence.get(str(row.get("user_id") or ""))
+        if state is False:
+            absent.append(row)
+        else:
+            skipped += 1
+    return absent, skipped
+
+
+def _pull_embed(guild, counts, done: int, total: int, finished: bool = False) -> discord.Embed:
+    if finished and counts["failed"] == 0 and counts["expired"] == 0:
+        color = _VAULT_GREEN
+    elif finished:
+        color = _VAULT_YELLOW
+    else:
+        color = _VAULT_BLURPLE
+    title = "✅ Pull finished" if finished else "⏳ Pulling members"
+    embed = _brand_embed(guild, title, f"`{_progress_bar(done, total)}`  **{done}/{total}**", color)
+    embed.add_field(name="🟢 Pulled", value=str(counts["pulled"]), inline=True)
+    embed.add_field(name="🟡 Already in", value=str(counts["already"]), inline=True)
+    embed.add_field(name="🔴 Failed", value=str(counts["failed"]), inline=True)
+    embed.add_field(name="🔴 Token expired", value=str(counts["expired"]), inline=True)
+    embed.add_field(name="⏭️ Skipped", value=str(counts["skipped"]), inline=True)
+    return embed
+
+
+def _preview_embed(guild, rows, skipped: int) -> discord.Embed:
+    embed = _brand_embed(guild, "👀 Pull preview", _name_lines(rows), _VAULT_YELLOW)
+    embed.add_field(name="Would pull", value=str(len(rows)), inline=True)
+    embed.add_field(name="⏭️ Skipped", value=str(skipped), inline=True)
+    embed.add_field(name="Note", value="Nobody was added.", inline=False)
+    return embed
+
+
+def _confirm_embed(guild, rows) -> discord.Embed:
+    embed = _brand_embed(
+        guild,
+        "⚠️ Confirm pull",
+        f"Add **{len(rows)}** verified members back into **{guild.name}**?\n\n{_name_lines(rows, 8)}",
+        _VAULT_YELLOW,
     )
+    embed.add_field(name="People", value=str(len(rows)), inline=True)
+    return embed
 
 
-@vault_group.command(name="pull", description="Force authorized people into this server. The bot must already be here.")
-@app_commands.describe(server_id="The old server ID they verified in. Leave empty for this server.")
-async def vault_pull_cmd(interaction: discord.Interaction, server_id: Optional[str] = None):
-    if interaction.guild is None or not _vault_staff(interaction):
-        await interaction.response.send_message("You need Manage Server, and you have to use this in the server they should join.", ephemeral=True)
-        return
-    secret = await _vault_secret()
-    if not secret:
-        await interaction.response.send_message("Save the client secret with /vault secret first.", ephemeral=True)
-        return
+async def _put_join(http, url: str, body: dict, headers: dict):
+    result = await http.put(url, json=body, headers=headers)
+    if result.status_code != 429:
+        return result
+    try:
+        retry = float(result.json().get("retry_after") or 1)
+    except Exception:
+        retry = 1.0
+    await asyncio.sleep(min(30.0, max(0.5, retry)))
+    return await http.put(url, json=body, headers=headers)
+
+
+async def _join_outcome(http, token: str, secret: str, guild_id: str, role_id: str, row) -> str:
+    uid = str(row.get("user_id") or "")
+    if str(row.get("guild_id") or "") != str(guild_id) or not uid.isdigit():
+        return "skipped"
+    if not (row.get("access_token") or row.get("refresh_token")):
+        return "skipped"
+    stored = dict(row)
+    stored["guild_id"] = str(guild_id)
+    stored["user_id"] = uid
+    access, _refresh = await _refresh_join_token(http, stored, secret)
+    if not access:
+        return "expired"
+    headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
+    url = f"{DISCORD_API}/guilds/{guild_id}/members/{uid}"
+    body = {"access_token": access}
+    if role_id:
+        body["roles"] = [role_id]
+    result = await _put_join(http, url, body, headers)
+    if result.status_code not in (201, 204) and role_id:
+        result = await _put_join(http, url, {"access_token": access}, headers)
+    if result.status_code == 201:
+        await db.vault_members.update_one(
+            {"guild_id": str(guild_id), "user_id": uid},
+            {"$addToSet": {"joined": str(guild_id)}},
+        )
+        _cache_presence(str(guild_id), uid, True)
+        return "pulled"
+    if result.status_code == 204:
+        await db.vault_members.update_one(
+            {"guild_id": str(guild_id), "user_id": uid},
+            {"$addToSet": {"joined": str(guild_id)}},
+        )
+        _cache_presence(str(guild_id), uid, True)
+        return "already"
+    _log(f"[vault-pull] {result.status_code} user={uid}")
+    return "failed"
+
+
+async def _run_pull(interaction: discord.Interaction, guild, user_ids) -> None:
+    counts = {"pulled": 0, "already": 0, "failed": 0, "expired": 0, "skipped": 0}
+    ordered = list(dict.fromkeys(str(user_id) for user_id in user_ids if str(user_id).isdigit()))
+    total = len(ordered)
+    try:
+        await interaction.edit_original_response(embed=_pull_embed(guild, counts, 0, total), view=None)
+    except Exception:
+        pass
     token = _bot_token()
     if not token:
-        await interaction.response.send_message("DISCORD_BOT_TOKEN is not set on this service.", ephemeral=True)
-        return
-    source = re.sub(r"\D", "", server_id or "") or str(interaction.guild.id)
-    target = str(interaction.guild.id)
-    role_id = ""
-    cfg = await db.vault_settings.find_one({"guild_id": target}, {"_id": 0, "role_id": 1})
-    if cfg and str(cfg.get("role_id") or "").isdigit():
-        role_id = str(cfg["role_id"])
-    await interaction.response.defer(ephemeral=True)
-    rows = await db.vault_members.find({"guild_id": source}, {"_id": 0}).to_list(150)
-    todo = [row for row in rows if target not in (row.get("joined") or []) and (row.get("refresh_token") or row.get("access_token"))]
-    if not todo:
-        await interaction.followup.send("Nobody authorized can be added. They have to press Verify and Authorize first.", ephemeral=True)
-        return
-
-    async def _run():
-        added = already = failed = 0
+        counts["failed"] = total
         try:
-            await interaction.edit_original_response(content=f"Adding 0/{len(todo)}...")
+            await interaction.edit_original_response(embed=_pull_embed(guild, counts, total, total, finished=True), view=None)
         except Exception:
             pass
-        async with httpx.AsyncClient(timeout=20) as http:
-            for index, row in enumerate(todo, start=1):
-                uid = str(row.get("user_id") or "")
-                row["guild_id"] = source
-                access, _refresh = await _refresh_join_token(http, row, secret)
-                if not access or not uid.isdigit():
-                    failed += 1
-                    continue
-                body = {"access_token": access}
-                if role_id:
-                    body["roles"] = [role_id]
-                result = await http.put(
-                    f"{DISCORD_API}/guilds/{target}/members/{uid}",
-                    json=body,
-                    headers={"Authorization": f"Bot {token}", "Content-Type": "application/json"},
-                )
-                if result.status_code not in (201, 204) and role_id:
-                    result = await http.put(
-                        f"{DISCORD_API}/guilds/{target}/members/{uid}",
-                        json={"access_token": access},
-                        headers={"Authorization": f"Bot {token}", "Content-Type": "application/json"},
+        return
+    secret = await _vault_secret()
+    role_id = ""
+    cfg = await db.vault_settings.find_one({"guild_id": str(guild.id)}, {"_id": 0, "role_id": 1})
+    if cfg and str(cfg.get("role_id") or "").isdigit():
+        role_id = str(cfg["role_id"])
+    rows = await _records_for(guild.id, ordered)
+    by_id = {str(row.get("user_id")): row for row in rows if str(row.get("guild_id")) == str(guild.id)}
+    async with httpx.AsyncClient(timeout=20) as http:
+        for index, uid in enumerate(ordered, start=1):
+            row = by_id.get(uid)
+            if row is None:
+                counts["skipped"] += 1
+            else:
+                try:
+                    kind = await _join_outcome(http, token, secret, str(guild.id), role_id, row)
+                except Exception as exc:
+                    _log(f"[vault-pull] {type(exc).__name__} user={uid}")
+                    kind = "failed"
+                counts[kind] = counts.get(kind, 0) + 1
+            if index % 5 == 0 or index == total:
+                try:
+                    await interaction.edit_original_response(
+                        embed=_pull_embed(guild, counts, index, total, finished=index == total),
+                        view=None,
                     )
-                if result.status_code == 201:
-                    added += 1
-                    await db.vault_members.update_one(
-                        {"guild_id": source, "user_id": uid},
-                        {"$addToSet": {"joined": target}},
-                    )
-                elif result.status_code == 204:
-                    already += 1
-                    await db.vault_members.update_one(
-                        {"guild_id": source, "user_id": uid},
-                        {"$addToSet": {"joined": target}},
-                    )
-                else:
-                    failed += 1
-                    _log(f"[vault-pull] {result.status_code} user={uid}")
-                if index % 5 == 0:
-                    try:
-                        await interaction.edit_original_response(content=f"Adding {index}/{len(todo)}... {added} new, {already} already in, {failed} failed.")
-                    except Exception:
-                        pass
-                await asyncio.sleep(1.2)
-        text = f"Done. {added} added, {already} already in, {failed} failed."
-        if failed:
-            text += " Failed usually means they removed the app, they are banned, or the bot is missing Create Invite."
-        try:
-            await interaction.edit_original_response(content=text)
-        except Exception:
-            _log(f"[vault-pull] {text}")
+                except Exception:
+                    pass
+            await asyncio.sleep(1.0)
 
-    task = asyncio.create_task(_run())
+
+def _start_pull(interaction: discord.Interaction, guild, user_ids) -> None:
+    task = asyncio.create_task(_run_pull(interaction, guild, user_ids))
     _PULLS.add(task)
     task.add_done_callback(_PULLS.discard)
+
+
+async def _present_pull(interaction: discord.Interaction, guild, rows, skipped: int, dry_run: bool) -> None:
+    if dry_run:
+        await interaction.edit_original_response(embed=_preview_embed(guild, rows, skipped), view=None)
+        return
+    if not rows:
+        embed = _brand_embed(guild, "Nothing to pull", "Nobody verified in this server needs to be added back.", _VAULT_YELLOW)
+        if skipped:
+            embed.add_field(name="⏭️ Skipped", value=str(skipped), inline=True)
+        await interaction.edit_original_response(embed=embed, view=None)
+        return
+    if len(rows) == 1:
+        _start_pull(interaction, guild, [str(rows[0].get("user_id"))])
+        return
+    view = VaultPullConfirm(interaction.user.id, guild.id, [str(row.get("user_id")) for row in rows])
+    await interaction.edit_original_response(embed=_confirm_embed(guild, rows), view=view)
+
+
+async def _present_ids(interaction: discord.Interaction, guild, user_ids, dry_run: bool = False) -> None:
+    wanted = [str(user_id) for user_id in user_ids if str(user_id).isdigit()]
+    rows = await _records_for(guild.id, wanted)
+    found = {str(row.get("user_id")) for row in rows}
+    missing = len([user_id for user_id in wanted if user_id not in found])
+    absent, skipped = await _split_absent(guild.id, rows)
+    await _present_pull(interaction, guild, absent, skipped + missing, dry_run)
+
+
+class VaultPullConfirm(discord.ui.View):
+    def __init__(self, owner_id: int, guild_id: int, user_ids):
+        super().__init__(timeout=120)
+        self.owner_id = owner_id
+        self.guild_id = int(guild_id)
+        self.user_ids = [str(user_id) for user_id in user_ids if str(user_id).isdigit()]
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id or not _vault_staff(interaction):
+            await interaction.response.send_message("This isn't yours.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Confirm pull", style=discord.ButtonStyle.danger, emoji="✅")
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        _start_pull(interaction, interaction.guild, self.user_ids)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(
+            embed=_brand_embed(interaction.guild, "Pull cancelled", "Nobody was added.", _VAULT_YELLOW),
+            view=None,
+        )
+
+
+class VaultIdsModal(discord.ui.Modal, title="Member IDs"):
+    ids = discord.ui.TextInput(
+        label="User IDs",
+        style=discord.TextStyle.paragraph,
+        placeholder="123456789012345678, 123456789012345679",
+        required=True,
+        max_length=1000,
+    )
+
+    def __init__(self, owner_id: int, guild_id: int):
+        super().__init__()
+        self.owner_id = owner_id
+        self.guild_id = int(guild_id)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id or not _vault_staff(interaction):
+            await interaction.response.send_message("This isn't yours.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        await _present_ids(interaction, interaction.guild, _parse_ids(self.ids.value))
+
+
+class VaultPullSelect(discord.ui.Select):
+    def __init__(self, options):
+        super().__init__(
+            placeholder="Choose members to pull",
+            min_values=1,
+            max_values=len(options),
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        view = self.view
+        if interaction.user.id != view.owner_id or not _vault_staff(interaction):
+            await interaction.response.send_message("This isn't yours.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        await _present_ids(interaction, interaction.guild, list(self.values))
+
+
+class VaultPickNav(discord.ui.Button):
+    def __init__(self, label: str, delta: int, disabled: bool):
+        super().__init__(label=label, style=discord.ButtonStyle.secondary, disabled=disabled)
+        self.delta = delta
+
+    async def callback(self, interaction: discord.Interaction):
+        view = self.view
+        if interaction.user.id != view.owner_id or not _vault_staff(interaction):
+            await interaction.response.send_message("This isn't yours.", ephemeral=True)
+            return
+        pages = max(1, (len(view.rows) + 24) // 25)
+        view.page = min(pages - 1, max(0, view.page + self.delta))
+        view._render()
+        await interaction.response.edit_message(embed=view.embed(), view=view)
+
+
+class VaultTypeIds(discord.ui.Button):
+    def __init__(self):
+        super().__init__(label="Type IDs", style=discord.ButtonStyle.primary)
+
+    async def callback(self, interaction: discord.Interaction):
+        view = self.view
+        if interaction.user.id != view.owner_id or not _vault_staff(interaction):
+            await interaction.response.send_message("This isn't yours.", ephemeral=True)
+            return
+        await interaction.response.send_modal(VaultIdsModal(view.owner_id, view.guild.id))
+
+
+class VaultPullPick(discord.ui.View):
+    def __init__(self, owner_id: int, guild, rows):
+        super().__init__(timeout=180)
+        self.owner_id = owner_id
+        self.guild = guild
+        self.rows = [
+            {"user_id": str(row.get("user_id")), "name": _safe_name(row.get("name"))}
+            for row in rows
+            if str(row.get("user_id") or "").isdigit()
+        ]
+        self.page = 0
+        self._render()
+
+    def embed(self) -> discord.Embed:
+        pages = max(1, (len(self.rows) + 24) // 25)
+        return _brand_embed(
+            self.guild,
+            "🎯 Pull specific members",
+            f"Choose who to add back.\n**{len(self.rows)}** verified members are not in the server.\nPage {self.page + 1} of {pages}.",
+        )
+
+    def _render(self) -> None:
+        self.clear_items()
+        start = self.page * 25
+        chunk = self.rows[start:start + 25]
+        if chunk:
+            self.add_item(VaultPullSelect([
+                discord.SelectOption(label=row["name"][:100], description=row["user_id"], value=row["user_id"])
+                for row in chunk
+            ]))
+        if len(self.rows) > 25:
+            pages = max(1, (len(self.rows) + 24) // 25)
+            self.add_item(VaultPickNav("Prev", -1, self.page <= 0))
+            self.add_item(VaultPickNav("Next", 1, self.page >= pages - 1))
+        self.add_item(VaultTypeIds())
+
+
+class VaultLookupPull(discord.ui.View):
+    def __init__(self, owner_id: int, user_id: str):
+        super().__init__(timeout=120)
+        self.owner_id = owner_id
+        self.user_id = str(user_id)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id or not _vault_staff(interaction):
+            await interaction.response.send_message("This isn't yours.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Pull", style=discord.ButtonStyle.primary, emoji="📥")
+    async def pull(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        _start_pull(interaction, interaction.guild, [self.user_id])
+
+
+class VaultRemoveConfirm(discord.ui.View):
+    def __init__(self, owner_id: int, guild_id: str, user_id: str, name: str):
+        super().__init__(timeout=60)
+        self.owner_id = owner_id
+        self.guild_id = str(guild_id)
+        self.user_id = str(user_id)
+        self.name = name
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id or not _vault_staff(interaction):
+            await interaction.response.send_message("This isn't yours.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Delete record", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await db.vault_members.delete_one({"guild_id": self.guild_id, "user_id": self.user_id})
+        await interaction.response.edit_message(
+            embed=_brand_embed(
+                interaction.guild,
+                "🗑️ Record deleted",
+                f"**{self.name}** · `{self.user_id}` was removed from the vault. They were not kicked.",
+                _VAULT_RED,
+            ),
+            view=None,
+        )
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(
+            embed=_brand_embed(interaction.guild, "Cancelled", "The record was kept.", _VAULT_YELLOW),
+            view=None,
+        )
+
+
+class VaultMemberPages(discord.ui.View):
+    def __init__(self, owner_id: int, guild, entries, title: str):
+        super().__init__(timeout=180)
+        self.owner_id = owner_id
+        self.guild = guild
+        self.entries = entries
+        self.title = title
+        self.page = 0
+        self._sync()
+
+    def _pages(self) -> int:
+        return max(1, (len(self.entries) + 9) // 10)
+
+    def embed(self) -> discord.Embed:
+        chunk = self.entries[self.page * 10:(self.page + 1) * 10]
+        lines = []
+        for row in chunk:
+            if row["in_server"] is True:
+                where = "🟢 In server"
+            elif row["in_server"] is False:
+                where = "🔴 Left"
+            else:
+                where = "🟡 Unknown"
+            lines.append(f"**{row['name']}**\n`{row['user_id']}` · {row['when']} · {where}")
+        embed = _brand_embed(self.guild, self.title, "\n\n".join(lines) or "Nobody on this page.")
+        embed.add_field(name="Page", value=f"{self.page + 1}/{self._pages()}", inline=True)
+        embed.add_field(name="People", value=str(len(self.entries)), inline=True)
+        return embed
+
+    def _sync(self) -> None:
+        self.prev.disabled = self.page <= 0
+        self.next.disabled = self.page >= self._pages() - 1
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id or not _vault_staff(interaction):
+            await interaction.response.send_message("This isn't yours.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Prev", style=discord.ButtonStyle.secondary)
+    async def prev(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page = max(0, self.page - 1)
+        self._sync()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary)
+    async def next(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page = min(self._pages() - 1, self.page + 1)
+        self._sync()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+
+def _member_entry(row, in_server) -> dict:
+    return {
+        "name": _safe_name(row.get("name")),
+        "user_id": str(row.get("user_id") or ""),
+        "when": _when_text(row),
+        "in_server": in_server,
+        "token": _token_state(row),
+    }
+
+
+async def _annotate_rows(guild_id, rows) -> list:
+    presence = await _presence_many(guild_id, [row.get("user_id") for row in rows])
+    return [_member_entry(row, presence.get(str(row.get("user_id") or ""))) for row in rows]
+
+
+_PULL_MODES = [
+    app_commands.Choice(name="All who left", value="all"),
+    app_commands.Choice(name="Specific members", value="specific"),
+    app_commands.Choice(name="Recent", value="recent"),
+]
+_PULL_DAYS = [
+    app_commands.Choice(name="1 day", value=1),
+    app_commands.Choice(name="7 days", value=7),
+    app_commands.Choice(name="30 days", value=30),
+    app_commands.Choice(name="All time", value=0),
+]
+_LIST_FILTERS = [
+    app_commands.Choice(name="All", value="all"),
+    app_commands.Choice(name="In server", value="in"),
+    app_commands.Choice(name="Left", value="left"),
+]
+
+
+@vault_group.command(name="pull", description="Bring verified members who left back into this server.")
+@app_commands.describe(
+    mode="Who to pull back into this server.",
+    days="For a recent pull, how far back to look.",
+    users="User IDs for a specific pull. Spaces or commas.",
+    dry_run="List who would be pulled, and do not add anyone.",
+)
+@app_commands.choices(mode=_PULL_MODES, days=_PULL_DAYS)
+async def vault_pull_cmd(
+    interaction: discord.Interaction,
+    mode: str,
+    days: Optional[int] = None,
+    users: Optional[str] = None,
+    dry_run: bool = False,
+):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    await interaction.edit_original_response(
+        embed=_brand_embed(interaction.guild, "⏳ Checking members", "Looking up who is still in the server."),
+    )
+    rows = await _guild_rows(interaction.guild.id)
+    if mode == "recent":
+        rows = _filter_recent(rows, int(days or 0))
+    if mode == "specific" and users:
+        wanted = set(_parse_ids(users))
+        rows = [row for row in rows if str(row.get("user_id")) in wanted]
+        absent, skipped = await _split_absent(interaction.guild.id, rows)
+        skipped += len(wanted - {str(row.get("user_id")) for row in rows})
+        await _present_pull(interaction, interaction.guild, absent, skipped, dry_run)
+        return
+    absent, skipped = await _split_absent(interaction.guild.id, rows)
+    if mode == "specific" and not dry_run:
+        if not absent:
+            await _present_pull(interaction, interaction.guild, [], skipped, False)
+            return
+        view = VaultPullPick(interaction.user.id, interaction.guild, absent)
+        await interaction.edit_original_response(embed=view.embed(), view=view)
+        return
+    await _present_pull(interaction, interaction.guild, absent, skipped, dry_run)
+
+
+@vault_group.command(name="stats", description="Show verify totals, who is here, and token status.")
+async def vault_stats_cmd(interaction: discord.Interaction):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    rows = await _guild_rows(interaction.guild.id)
+    entries = await _annotate_rows(interaction.guild.id, rows)
+    now = datetime.now(timezone.utc).timestamp()
+
+    def _since(seconds: int) -> int:
+        cutoff = now - seconds
+        return sum(1 for row in rows if (_verified_unix(row) or 0) >= cutoff and _verified_unix(row))
+
+    here = sum(1 for entry in entries if entry["in_server"] is True)
+    left = sum(1 for entry in entries if entry["in_server"] is False)
+    unknown = sum(1 for entry in entries if entry["in_server"] is None)
+    valid = sum(1 for row in rows if _token_state(row) == "valid")
+    expired = sum(1 for row in rows if _token_state(row) == "expired")
+    embed = _brand_embed(interaction.guild, "📊 Vault stats", "Verified members stored for this server.")
+    embed.add_field(name="👥 Total verified", value=str(len(rows)), inline=True)
+    embed.add_field(name="🟢 In server", value=str(here), inline=True)
+    embed.add_field(name="🔴 Left", value=str(left), inline=True)
+    embed.add_field(name="🟡 Unknown", value=str(unknown), inline=True)
+    embed.add_field(name="🟢 Tokens valid", value=str(valid), inline=True)
+    embed.add_field(name="🔴 Tokens expired", value=str(expired), inline=True)
+    embed.add_field(name="🕐 Last 24h", value=str(_since(86400)), inline=True)
+    embed.add_field(name="📅 Last 7 days", value=str(_since(7 * 86400)), inline=True)
+    embed.add_field(name="🗓️ Last 30 days", value=str(_since(30 * 86400)), inline=True)
+    embed.add_field(name="Time", value="New verifications store a time. Older records show as unknown.", inline=False)
+    await interaction.edit_original_response(embed=embed)
+
+
+@vault_group.command(name="list", description="Page through verified members.")
+@app_commands.describe(show="All verified members, only people here, or only people who left.")
+@app_commands.choices(show=_LIST_FILTERS)
+async def vault_list_cmd(interaction: discord.Interaction, show: str = "all"):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    rows = await _guild_rows(interaction.guild.id)
+    entries = await _annotate_rows(interaction.guild.id, rows)
+    if show == "in":
+        entries = [entry for entry in entries if entry["in_server"] is True]
+        title = "🟢 In the server"
+    elif show == "left":
+        entries = [entry for entry in entries if entry["in_server"] is False]
+        title = "🔴 Left the server"
+    else:
+        title = "👥 Verified members"
+    if not entries:
+        await interaction.edit_original_response(
+            embed=_brand_embed(interaction.guild, title, "Nobody matches.", _VAULT_YELLOW),
+        )
+        return
+    view = VaultMemberPages(interaction.user.id, interaction.guild, entries, title)
+    await interaction.edit_original_response(embed=view.embed(), view=view)
+
+
+@vault_group.command(name="lookup", description="Show one verified member.")
+@app_commands.describe(user_or_id="A mention or a user ID.")
+async def vault_lookup_cmd(interaction: discord.Interaction, user_or_id: str):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    found = _parse_ids(user_or_id)
+    if not found:
+        await interaction.response.send_message("Give a user ID or a mention.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    rows = await _records_for(interaction.guild.id, found[:1])
+    if not rows:
+        await interaction.edit_original_response(
+            embed=_brand_embed(interaction.guild, "🔎 Lookup", f"`{found[0]}` has not verified in this server.", _VAULT_YELLOW),
+        )
+        return
+    row = rows[0]
+    state = await _member_in_guild(str(interaction.guild.id), str(row.get("user_id")))
+    token = _token_state(row)
+    token_label = {"valid": "🟢 Valid", "expired": "🔴 Expired", "none": "🔴 None"}.get(token, "🟡 Unknown")
+    where = "🟢 In server" if state is True else ("🔴 Left" if state is False else "🟡 Unknown")
+    embed = _brand_embed(interaction.guild, f"🔎 {_safe_name(row.get('name'))}")
+    embed.add_field(name="User ID", value=f"`{row.get('user_id')}`", inline=True)
+    embed.add_field(name="Verified", value=_when_text(row), inline=True)
+    embed.add_field(name="Token", value=token_label, inline=True)
+    embed.add_field(name="Server", value=where, inline=True)
+    view = None
+    if state is not True:
+        view = VaultLookupPull(interaction.user.id, str(row.get("user_id")))
+    await interaction.edit_original_response(embed=embed, view=view)
+
+
+@vault_group.command(name="remove", description="Delete one stored verify record.")
+@app_commands.describe(user_or_id="A mention or a user ID.")
+async def vault_remove_cmd(interaction: discord.Interaction, user_or_id: str):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    found = _parse_ids(user_or_id)
+    if not found:
+        await interaction.response.send_message("Give a user ID or a mention.", ephemeral=True)
+        return
+    rows = await _records_for(interaction.guild.id, found[:1])
+    if not rows:
+        await interaction.response.send_message(
+            embed=_brand_embed(interaction.guild, "🗑️ Remove", f"`{found[0]}` is not stored for this server.", _VAULT_YELLOW),
+            ephemeral=True,
+        )
+        return
+    name = _safe_name(rows[0].get("name"))
+    embed = _brand_embed(
+        interaction.guild,
+        "🗑️ Delete this record?",
+        f"**{name}** · `{found[0]}`\nThis forgets their verify data. It does not kick them.",
+        _VAULT_RED,
+    )
+    view = VaultRemoveConfirm(interaction.user.id, str(interaction.guild.id), found[0], name)
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
+@vault_group.command(name="settings", description="Show the verify role, channel, and setup status.")
+async def vault_settings_cmd(interaction: discord.Interaction):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    cfg = await db.vault_settings.find_one({"guild_id": str(interaction.guild.id)}, {"_id": 0}) or {}
+    role = interaction.guild.get_role(int(cfg["role_id"])) if str(cfg.get("role_id") or "").isdigit() else None
+    channel = interaction.guild.get_channel(int(cfg["channel_id"])) if str(cfg.get("channel_id") or "").isdigit() else None
+    unverified = interaction.guild.get_role(int(cfg["unverified_role_id"])) if str(cfg.get("unverified_role_id") or "").isdigit() else None
+    secret = await _vault_secret()
+    ready = bool(role and secret and _vault_public())
+    embed = _brand_embed(
+        interaction.guild,
+        "⚙️ Vault settings",
+        "🟢 Ready to verify." if ready else "🟡 Finish the role, the public URL, and the client secret.",
+        _VAULT_GREEN if ready else _VAULT_YELLOW,
+    )
+    embed.add_field(name="🛡️ Verify role", value=role.mention if role else "🔴 Not set", inline=True)
+    embed.add_field(name="📢 Channel", value=channel.mention if channel else "🔴 Not set", inline=True)
+    embed.add_field(
+        name="🚫 Unverified role",
+        value=unverified.mention if unverified else "🟡 Name fallback (`Unverified`)",
+        inline=True,
+    )
+    embed.add_field(name="🔑 Client secret", value="🟢 Saved" if secret else "🔴 Not saved", inline=True)
+    embed.add_field(name="🌐 Public URL", value="🟢 Set" if _vault_public() else "🔴 Not set", inline=True)
+    embed.add_field(name="📋 Panel", value="🟢 Channel saved" if channel else "🟡 Use `/vault verify`", inline=True)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 # EDIT PERKS HERE. Placeholder lines the server owner can change.
@@ -1385,17 +2142,24 @@ async def on_ready():
         _log(f"[sync] {exc}")
 
 
-def _vault_page(title: str, body: str) -> HTMLResponse:
-    safe_title = title.replace("<", "")
+def _vault_page(title: str, body: str, ok: bool = True) -> HTMLResponse:
+    def _escape(value: str) -> str:
+        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    safe_title = _escape(title)
+    safe_body = _escape(body)
+    accent = "#57F287" if ok else "#ED4245"
+    mark = "Verified" if ok else "Notice"
     return HTMLResponse(f"""<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{safe_title}</title>
 <style>
 body{{margin:0;background:#111214;color:#f2f3f5;font-family:system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center}}
-main{{max-width:420px;padding:28px;text-align:center}}
-h1{{font-size:1.6rem;margin:0 0 10px}}
-p{{color:#b5bac1;line-height:1.45}}
-</style></head><body><main><h1>{safe_title}</h1><p>{body}</p></main></body></html>""")
+main{{max-width:440px;margin:24px;padding:32px 28px;background:#1e1f22;border-radius:16px;border-top:4px solid {accent};text-align:center;box-shadow:0 12px 40px rgba(0,0,0,.35)}}
+p.mark{{margin:0 0 12px;color:{accent};font-size:.78rem;letter-spacing:.14em;text-transform:uppercase}}
+h1{{font-size:1.7rem;margin:0 0 12px}}
+p{{color:#b5bac1;line-height:1.5;margin:0}}
+</style></head><body><main><p class="mark">{mark}</p><h1>{safe_title}</h1><p>{safe_body}</p></main></body></html>""")
 
 
 async def _vault_client_secret() -> str:
@@ -1475,13 +2239,13 @@ async def vault_go(guild: str = ""):
     client_id = _client_id()
     redirect = _vault_redirect()
     if not guild_id or not client_id or not redirect:
-        return _vault_page("Not ready", "Verification is not set up yet. Ask the server owner to finish it.")
+        return _vault_page("Not ready", "Verification is not set up yet. Ask the server owner to finish it.", ok=False)
     secret = await _vault_client_secret()
     if not secret:
-        return _vault_page("Not ready", "Verification is not set up yet. Ask the server owner to finish it.")
+        return _vault_page("Not ready", "Verification is not set up yet. Ask the server owner to finish it.", ok=False)
     cfg = await db.vault_settings.find_one({"guild_id": guild_id}, {"_id": 0, "role_id": 1})
     if not cfg:
-        return _vault_page("Not ready", "This server has not posted a verify link yet.")
+        return _vault_page("Not ready", "This server has not posted a verify link yet.", ok=False)
     state = secrets.token_urlsafe(24)
     await db.vault_states.insert_one({
         "state": state,
@@ -1503,17 +2267,17 @@ async def vault_go(guild: str = ""):
 @app.get("/vault/callback", response_class=HTMLResponse)
 async def vault_callback(code: str = "", state: str = "", error: str = ""):
     if error:
-        return _vault_page("Cancelled", "You closed Discord's Authorize screen. Nothing was saved.")
+        return _vault_page("Cancelled", "You closed Discord's Authorize screen. Nothing was saved.", ok=False)
     saved = await db.vault_states.find_one({"state": state}, {"_id": 0}) if state else None
     if not saved:
-        return _vault_page("Link expired", "Open the verify message in Discord and press Verify again.")
+        return _vault_page("Link expired", "Open the verify message in Discord and press Verify again.", ok=False)
     await db.vault_states.delete_one({"state": state})
     secret = await _vault_client_secret()
     client_id = _client_id()
     token = _bot_token()
     redirect = _vault_redirect()
     if not secret or not token or not client_id or not redirect:
-        return _vault_page("Not ready", "Verification is not set up yet.")
+        return _vault_page("Not ready", "Verification is not set up yet.", ok=False)
     guild_id = saved["guild_id"]
     cfg = await db.vault_settings.find_one({"guild_id": guild_id}, {"_id": 0}) or {}
     async with httpx.AsyncClient(timeout=20) as http:
@@ -1530,15 +2294,16 @@ async def vault_callback(code: str = "", state: str = "", error: str = ""):
         )
         if tok.status_code >= 400:
             _log(f"[vault] token exchange {tok.status_code}")
-            return _vault_page("Could not verify", "Discord rejected the login. Press Verify and try again.")
+            return _vault_page("Could not verify", "Discord rejected the login. Press Verify and try again.", ok=False)
         tok_data = tok.json()
         access = tok_data.get("access_token") or ""
         me = await http.get(f"{DISCORD_API}/users/@me", headers={"Authorization": f"Bearer {access}"})
         if me.status_code >= 400:
-            return _vault_page("Could not verify", "Discord did not return the account. Try again.")
+            return _vault_page("Could not verify", "Discord did not return the account. Try again.", ok=False)
         user = me.json()
         name = (user.get("global_name") or user.get("username") or "there").replace("&", "").replace("<", "").replace(">", "")
         expires = int(tok_data.get("expires_in") or 0)
+        verified_now = datetime.now(timezone.utc)
         await db.vault_members.update_one(
             {"guild_id": guild_id, "user_id": str(user["id"])},
             {"$set": {
@@ -1546,8 +2311,9 @@ async def vault_callback(code: str = "", state: str = "", error: str = ""):
                 "username": user.get("username") or "",
                 "access_token": access,
                 "refresh_token": tok_data.get("refresh_token") or "",
-                "expires_at": datetime.now(timezone.utc).timestamp() + max(0, expires - 60),
-                "at": datetime.now(timezone.utc).isoformat(),
+                "expires_at": verified_now.timestamp() + max(0, expires - 60),
+                "at": verified_now.isoformat(),
+                "verified_at": int(verified_now.timestamp()),
             }},
             upsert=True,
         )

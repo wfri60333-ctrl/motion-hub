@@ -66,7 +66,7 @@ A free Render instance sleeps after idle time, and the Discord gateway drops wit
 
 ## Commands
 
-`/vault backup`, `list`, `restore`, `secret`, `verify`, `link`, `members`, `pull`. Staff commands need Manage Server. `/vault secret` is limited to the bot owner.
+`/vault backup`, `backups`, `restore`, `secret`, `verify`, `link`, `members`, `pull`, `stats`, `list`, `lookup`, `remove`, `settings`. Staff commands need Manage Server. `/vault secret` is limited to the bot owner. Saved backups are `/vault backups`. `/vault list` pages through verified members. `/vault pull` can pull everyone who left, a chosen set, or people who verified recently, with a preview and a confirm step.
 
 `/premiumpanel` posts the Premium panel in the current channel. Perk lines live in `PREMIUM_PERKS` in `app.py` (`# EDIT PERKS HERE.`). `/ticket add` lets another member view and send in that ticket. `/ticket close` opens an ephemeral multi-select of open tickets and deletes the ones you pick. `/ticket clearall` asks you to confirm, then deletes every open ticket. Those need Manage Server. Nothing is posted inside the tickets when they are closed from those commands.
 
