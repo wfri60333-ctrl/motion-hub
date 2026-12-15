@@ -717,7 +717,7 @@ async def _require_home_membership(interaction: discord.Interaction) -> bool:
 
                 async def _channel() -> None:
                     try:
-                        await _reply(interaction, text, ephemeral=False)
+                        await _reply(interaction, text, ephemeral=True)
                     except Exception as exc:
                         _log(f"[home] join reply failed: {type(exc).__name__}")
 
