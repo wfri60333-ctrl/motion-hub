@@ -677,10 +677,8 @@ def _ticket_welcome_embed(member: discord.Member) -> discord.Embed:
     embed = discord.Embed(
         title="Premium Ticket",
         description=(
-            f"{member.mention}\n"
-            "Say if you want to buy Premium, or let us know you boosted twice.\n"
-            f"\n{_EMBED_RULE}\n"
-            "Staff will reply in this channel."
+            "Thanks for opening a ticket. A staff member will be with you shortly — let us know what you need and we’ll take care of it.\n"
+            f"\n{_EMBED_RULE}"
         ),
         color=_PREMIUM_COLOR,
         timestamp=datetime.now(timezone.utc),
