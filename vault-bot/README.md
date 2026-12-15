@@ -68,4 +68,6 @@ A free Render instance sleeps after idle time, and the Discord gateway drops wit
 
 `/vault backup`, `list`, `restore`, `secret`, `verify`, `link`, `members`, `pull`. Staff commands need Manage Server. `/vault secret` is limited to the bot owner.
 
-`/premiumpanel` posts the Premium panel in the current channel. Perk lines live in `PREMIUM_PERKS` in `app.py` (`# EDIT PERKS HERE.`). `/ticket close` deletes the ticket channel you are in. `/ticket add` lets another member view and send in that ticket. Those need Manage Server too. The Make a Ticket button is a persistent view (`premium:ticket`) registered on ready.
+`/premiumpanel` posts the Premium panel in the current channel. Perk lines live in `PREMIUM_PERKS` in `app.py` (`# EDIT PERKS HERE.`). `/ticket add` lets another member view and send in that ticket. `/ticket close` opens an ephemeral multi-select of open tickets and deletes the ones you pick. `/ticket clearall` asks you to confirm, then deletes every open ticket. Those need Manage Server. Nothing is posted inside the tickets when they are closed from those commands.
+
+The Make a Ticket button is a persistent view (`premium:ticket`). Each ticket's Close button is a persistent view (`ticket:close`) and only staff can use it. Both are registered on ready.

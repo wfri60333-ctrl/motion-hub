@@ -651,17 +651,43 @@ def _ticket_open_lock(guild_id: int, user_id: int) -> asyncio.Lock:
     return lock
 
 
+_PREMIUM_COLOR = 0xF1C40F
+_EMBED_RULE = "━━━━━━━━━━━━━━━━━━━━"
+
+
 def _premium_embed() -> discord.Embed:
+    perks = "\n".join(f"• {line}" for line in PREMIUM_PERKS)
     embed = discord.Embed(
         title="Premium",
-        description="\n".join(f"• {line}" for line in PREMIUM_PERKS),
-        color=0xF1C40F,
+        description=f"Private access for members who want more from this server.\n\n{_EMBED_RULE}",
+        color=_PREMIUM_COLOR,
+        timestamp=datetime.now(timezone.utc),
     )
+    embed.add_field(name="Perks", value=perks, inline=False)
     embed.add_field(
         name="How do I get Premium?",
-        value="Make a ticket to buy or boost 2 times.",
+        value="Want Premium? Open a ticket below and our team will get you set up — or unlock it for free by boosting the server twice.",
         inline=False,
     )
+    embed.set_footer(text="Open a ticket with the button below")
+    return embed
+
+
+def _ticket_welcome_embed(member: discord.Member) -> discord.Embed:
+    embed = discord.Embed(
+        title="Premium Ticket",
+        description=(
+            f"{member.mention}\n"
+            "Say if you want to buy Premium, or let us know you boosted twice.\n"
+            f"\n{_EMBED_RULE}\n"
+            "Staff will reply in this channel."
+        ),
+        color=_PREMIUM_COLOR,
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.add_field(name="Opened by", value=member.mention, inline=True)
+    embed.add_field(name="Status", value="Open", inline=True)
+    embed.set_footer(text="Staff can close this ticket with the button below")
     return embed
 
 
@@ -698,8 +724,14 @@ def _is_ticket_channel(channel) -> bool:
     return isinstance(channel, discord.TextChannel) and _ticket_opener_id(channel) is not None
 
 
+def _open_tickets(guild: discord.Guild) -> list:
+    found = [channel for channel in guild.text_channels if _is_ticket_channel(channel)]
+    found.sort(key=lambda channel: channel.id, reverse=True)
+    return found
+
+
 def _find_open_ticket(guild: discord.Guild, user_id: int) -> Optional[discord.TextChannel]:
-    for channel in guild.text_channels:
+    for channel in _open_tickets(guild):
         if _ticket_opener_id(channel) == user_id:
             return channel
     return None
@@ -781,7 +813,11 @@ async def _create_ticket(guild: discord.Guild, member: discord.Member) -> discor
         reason=f"Premium ticket for {member}",
     )
     try:
-        await channel.send(f"{member.mention} this is your ticket. Say if you want to buy Premium or you boosted twice.")
+        await channel.send(
+            content=member.mention,
+            embed=_ticket_welcome_embed(member),
+            view=TicketCloseView(),
+        )
     except discord.HTTPException as exc:
         _log(f"[ticket] welcome failed: {exc}")
     return channel
@@ -791,7 +827,7 @@ class PremiumTicketView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Make a Ticket", style=discord.ButtonStyle.primary, custom_id="premium:ticket")
+    @discord.ui.button(label="Make a Ticket", style=discord.ButtonStyle.primary, custom_id="premium:ticket", emoji="✨")
     async def make_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.guild is None:
             await interaction.response.send_message("Use this in a server.", ephemeral=True)
@@ -823,6 +859,164 @@ class PremiumTicketView(discord.ui.View):
             await interaction.followup.send(f"Your ticket is {channel.mention}.", ephemeral=True)
 
 
+class TicketCloseView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Close", style=discord.ButtonStyle.danger, custom_id="ticket:close", emoji="🔒")
+    async def close_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this in a server.", ephemeral=True)
+            return
+        if not _vault_staff(interaction):
+            await interaction.response.send_message("Only staff can close tickets.", ephemeral=True)
+            return
+        channel = interaction.channel
+        if not _is_ticket_channel(channel):
+            channel = interaction.guild.get_channel(interaction.channel_id)
+        if not _is_ticket_channel(channel):
+            await interaction.response.send_message("This isn't a ticket.", ephemeral=True)
+            return
+        await interaction.response.send_message("Ticket closed.", ephemeral=True)
+        try:
+            await channel.delete(reason=f"Ticket closed by {interaction.user}")
+        except discord.NotFound:
+            return
+        except discord.Forbidden:
+            await interaction.followup.send("I need Manage Channels to delete this ticket.", ephemeral=True)
+        except discord.HTTPException as exc:
+            _log(f"[ticket-close] {exc}")
+            await interaction.followup.send("I couldn't delete this ticket.", ephemeral=True)
+
+
+def _close_summary(closed: int, failed: int) -> str:
+    if closed == 0 and failed == 0:
+        return "Those tickets are already closed."
+    if closed == 1:
+        text = "Closed 1 ticket."
+    else:
+        text = f"Closed {closed} tickets."
+    if failed:
+        text += f" {failed} could not be deleted."
+    return text
+
+
+async def _delete_tickets(channels, reason: str):
+    closed = 0
+    failed = 0
+    for channel in list(channels):
+        if not _is_ticket_channel(channel):
+            continue
+        try:
+            await channel.delete(reason=reason)
+            closed += 1
+        except discord.NotFound:
+            continue
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            _log(f"[ticket-delete] {exc}")
+            failed += 1
+    return closed, failed
+
+
+def _ticket_select_options(channels) -> list:
+    options = []
+    seen = set()
+    for channel in channels[:25]:
+        opener = _ticket_opener_id(channel)
+        label = (channel.name or "ticket")[:100]
+        if label in seen:
+            suffix = f" · {str(opener or channel.id)[-4:]}"
+            label = f"{label[:100 - len(suffix)]}{suffix}"
+        seen.add(label)
+        description = f"Opened by {opener}"[:100] if opener else None
+        options.append(discord.SelectOption(label=label, value=str(channel.id), description=description))
+    return options
+
+
+class TicketCloseSelect(discord.ui.Select):
+    def __init__(self, options):
+        super().__init__(
+            placeholder="Select tickets to close",
+            min_values=1,
+            max_values=len(options),
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this in a server.", ephemeral=True)
+            return
+        if interaction.user.id != self.view.owner_id or not _vault_staff(interaction):
+            await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        chosen = []
+        missed = 0
+        for raw in self.values:
+            if not str(raw).isdigit():
+                missed += 1
+                continue
+            channel = interaction.guild.get_channel(int(raw))
+            if channel is None:
+                try:
+                    channel = await interaction.guild.fetch_channel(int(raw))
+                except discord.NotFound:
+                    continue
+                except (discord.Forbidden, discord.HTTPException) as exc:
+                    _log(f"[ticket-close] {exc}")
+                    missed += 1
+                    continue
+            if _is_ticket_channel(channel):
+                chosen.append(channel)
+        closed, failed = await _delete_tickets(chosen, f"Tickets closed by {interaction.user}")
+        failed += missed
+        try:
+            await interaction.edit_original_response(content=_close_summary(closed, failed), view=None)
+        except discord.HTTPException as exc:
+            _log(f"[ticket-close] {exc}")
+
+
+class TicketClosePick(discord.ui.View):
+    def __init__(self, channels, owner_id: int):
+        super().__init__(timeout=120)
+        self.owner_id = owner_id
+        self.add_item(TicketCloseSelect(_ticket_select_options(channels)))
+
+
+class TicketClearConfirm(discord.ui.View):
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=60)
+        self.owner_id = owner_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("This isn't yours.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this in a server.", ephemeral=True)
+            return
+        if not _vault_staff(interaction):
+            await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        closed, failed = await _delete_tickets(
+            _open_tickets(interaction.guild),
+            f"All tickets cleared by {interaction.user}",
+        )
+        try:
+            await interaction.edit_original_response(content=_close_summary(closed, failed), view=None)
+        except discord.HTTPException as exc:
+            _log(f"[ticket-clear] {exc}")
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Cancelled. No tickets were closed.", view=None)
+
+
 @tree.command(name="premiumpanel", description="Post the Premium panel in this channel.")
 async def premiumpanel_cmd(interaction: discord.Interaction):
     if interaction.guild is None or not _vault_staff(interaction):
@@ -847,23 +1041,42 @@ async def premiumpanel_cmd(interaction: discord.Interaction):
 ticket_group = app_commands.Group(name="ticket", description="Manage premium tickets.")
 
 
-@ticket_group.command(name="close", description="Delete the ticket channel you are in.")
+@ticket_group.command(name="close", description="Choose one or more open tickets and delete them.")
 async def ticket_close_cmd(interaction: discord.Interaction):
     if interaction.guild is None or not _vault_staff(interaction):
         await interaction.response.send_message("You need Manage Server.", ephemeral=True)
         return
-    channel = interaction.channel
-    if not _is_ticket_channel(channel):
-        await interaction.response.send_message("Use this inside a ticket channel.", ephemeral=True)
+    tickets = _open_tickets(interaction.guild)
+    if not tickets:
+        await interaction.response.send_message("No open tickets.", ephemeral=True)
         return
-    await interaction.response.send_message("Closing this ticket.", ephemeral=True)
-    try:
-        await channel.delete(reason=f"Ticket closed by {interaction.user}")
-    except discord.Forbidden:
-        await interaction.followup.send("I need Manage Channels to delete this ticket.", ephemeral=True)
-    except discord.HTTPException as exc:
-        _log(f"[ticket-close] {exc}")
-        await interaction.followup.send("I couldn't delete this ticket.", ephemeral=True)
+    shown = tickets[:25]
+    text = "Choose one or more tickets to close."
+    if len(tickets) > len(shown):
+        text = f"Choose tickets to close. Showing the {len(shown)} newest of {len(tickets)}. Run this again for the rest, or use /ticket clearall."
+    await interaction.response.send_message(
+        text,
+        view=TicketClosePick(shown, interaction.user.id),
+        ephemeral=True,
+    )
+
+
+@ticket_group.command(name="clearall", description="Delete every open ticket after you confirm.")
+async def ticket_clearall_cmd(interaction: discord.Interaction):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    tickets = _open_tickets(interaction.guild)
+    if not tickets:
+        await interaction.response.send_message("No open tickets.", ephemeral=True)
+        return
+    count = len(tickets)
+    noun = "ticket" if count == 1 else "tickets"
+    await interaction.response.send_message(
+        f"Delete all {count} open {noun}? This cannot be undone.",
+        view=TicketClearConfirm(interaction.user.id),
+        ephemeral=True,
+    )
 
 
 @ticket_group.command(name="add", description="Let another member see this ticket.")
@@ -930,6 +1143,10 @@ async def on_ready():
         client.add_view(PremiumTicketView())
     except Exception as exc:
         _log(f"[premium-view] failed: {exc}")
+    try:
+        client.add_view(TicketCloseView())
+    except Exception as exc:
+        _log(f"[ticket-view] failed: {exc}")
     try:
         asyncio.create_task(_sync_commands())
     except Exception as exc:
