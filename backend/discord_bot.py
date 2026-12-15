@@ -375,7 +375,7 @@ async def on_ready():
     except Exception as exc:
         _log(f"[store] startup failed: {exc}")
     try:
-        await client.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name="Porn"))
+        await client.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name="Rising Raid Bot | /help"))
     except Exception as exc:
         _log(f"[presence] {exc}")
     try:
