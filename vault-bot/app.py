@@ -230,6 +230,73 @@ async def _restore_backup(guild: discord.Guild, doc: dict) -> str:
     return f"Added {made_roles} roles, {made_categories} categories, and {made_channels} channels. Existing ones were left alone."
 
 
+def _stored_unverified_id(doc) -> str:
+    raw = str((doc or {}).get("unverified_role_id") or "").strip()
+    return raw if raw.isdigit() else ""
+
+
+def _matching_unverified_id(stored: str, roles) -> str:
+    rows = []
+    for role in roles or []:
+        if isinstance(role, dict):
+            role_id = str(role.get("id") or "")
+            name = str(role.get("name") or "")
+        else:
+            role_id = str(getattr(role, "id", "") or "")
+            name = str(getattr(role, "name", "") or "")
+        if role_id.isdigit():
+            rows.append((role_id, name))
+    if stored and any(role_id == stored for role_id, _name in rows):
+        return stored
+    for role_id, name in rows:
+        if name.lower() == "unverified":
+            return role_id
+    return ""
+
+
+async def _drop_unverified(member, doc, verified_role_id: int) -> None:
+    chosen = _matching_unverified_id(_stored_unverified_id(doc), getattr(member.guild, "roles", ()))
+    if not chosen or int(chosen) == int(verified_role_id):
+        return
+    role = member.guild.get_role(int(chosen))
+    if role is None or role not in getattr(member, "roles", ()):
+        return
+    try:
+        await member.remove_roles(role, reason="Vault verify")
+    except Exception as exc:
+        _log(f"[vault-verify] unverified remove failed: {type(exc).__name__}")
+
+
+async def _rest_remove_unverified(http, token: str, guild_id: str, user_id: str, cfg, verified_role_id: str) -> None:
+    stored = _stored_unverified_id(cfg)
+    role_id = ""
+    try:
+        roles = await http.get(
+            f"{DISCORD_API}/guilds/{guild_id}/roles",
+            headers={"Authorization": f"Bot {token}"},
+        )
+        if roles.status_code < 400 and isinstance(roles.json(), list):
+            role_id = _matching_unverified_id(stored, roles.json())
+        else:
+            _log(f"[vault-verify] roles {roles.status_code} guild={guild_id}")
+            role_id = stored
+    except Exception as exc:
+        _log(f"[vault-verify] roles lookup failed: {type(exc).__name__}")
+        role_id = stored
+    if not role_id or role_id == str(verified_role_id):
+        return
+    try:
+        removed = await http.delete(
+            f"{DISCORD_API}/guilds/{guild_id}/members/{user_id}/roles/{role_id}",
+            headers={"Authorization": f"Bot {token}"},
+        )
+    except Exception as exc:
+        _log(f"[vault-verify] unverified remove failed: {type(exc).__name__}")
+        return
+    if removed.status_code != 204:
+        _log(f"[vault-verify] unverified remove {removed.status_code} guild={guild_id}")
+
+
 class VaultVerify(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -257,6 +324,7 @@ class VaultVerify(discord.ui.View):
         except discord.Forbidden:
             await interaction.response.send_message("Move my role above the verify role.", ephemeral=True)
             return
+        await _drop_unverified(member, doc, role.id)
         await db.vault_members.update_one(
             {"guild_id": str(interaction.guild.id), "user_id": str(member.id)},
             {"$set": {"name": str(member), "at": datetime.now(timezone.utc).isoformat()}},
@@ -447,13 +515,19 @@ async def vault_secret_cmd(interaction: discord.Interaction, secret: str):
 
 
 @vault_group.command(name="verify", description="Set the verified role and post the Authorize link in this channel.")
-@app_commands.describe(role="The role people get after they press Authorize.")
-async def vault_verify_cmd(interaction: discord.Interaction, role: discord.Role):
+@app_commands.describe(
+    role="The role people get after they press Authorize.",
+    unverified_role="Role to remove after verify.",
+)
+async def vault_verify_cmd(interaction: discord.Interaction, role: discord.Role, unverified_role: Optional[discord.Role] = None):
     if interaction.guild is None or not _vault_staff(interaction):
         await interaction.response.send_message("You need Manage Server.", ephemeral=True)
         return
     if role.managed or role.is_default():
         await interaction.response.send_message("Pick a normal role.", ephemeral=True)
+        return
+    if unverified_role is not None and (unverified_role.managed or unverified_role.is_default() or unverified_role.id == role.id):
+        await interaction.response.send_message("Pick a normal role to remove.", ephemeral=True)
         return
     secret = await _vault_secret()
     if not secret:
@@ -469,9 +543,12 @@ async def vault_verify_cmd(interaction: discord.Interaction, role: discord.Role)
             ephemeral=True,
         )
         return
+    saved = {"role_id": str(role.id), "channel_id": str(interaction.channel_id)}
+    if unverified_role is not None:
+        saved["unverified_role_id"] = str(unverified_role.id)
     await db.vault_settings.update_one(
         {"guild_id": str(interaction.guild.id)},
-        {"$set": {"role_id": str(role.id), "channel_id": str(interaction.channel_id)}},
+        {"$set": saved},
         upsert=True,
     )
     try:
@@ -479,10 +556,10 @@ async def vault_verify_cmd(interaction: discord.Interaction, role: discord.Role)
     except discord.Forbidden:
         await interaction.response.send_message("I need Send Messages in this channel, and the bot has to be in the server.", ephemeral=True)
         return
-    await interaction.response.send_message(
-        f"Verify link posted. The role is {role.mention}. People must press Authorize, not just close the page.",
-        ephemeral=True,
-    )
+    text = f"Verify link posted. The role is {role.mention}. People must press Authorize, not just close the page."
+    if unverified_role is not None:
+        text += f" {unverified_role.mention} is removed after verify."
+    await interaction.response.send_message(text, ephemeral=True)
 
 
 @vault_group.command(name="link", description="Post the Authorize link again in this channel.")
@@ -1326,6 +1403,7 @@ async def vault_callback(code: str = "", state: str = "", error: str = ""):
             json=body,
             headers={"Authorization": f"Bot {token}", "Content-Type": "application/json"},
         )
+        role_applied = added.status_code == 201 and role_id.isdigit()
         if added.status_code not in (201, 204) and role_id.isdigit():
             added = await http.put(
                 f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}",
@@ -1333,10 +1411,13 @@ async def vault_callback(code: str = "", state: str = "", error: str = ""):
                 headers={"Authorization": f"Bot {token}", "Content-Type": "application/json"},
             )
         if added.status_code == 204 and role_id.isdigit():
-            await http.put(
+            gave = await http.put(
                 f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}/roles/{role_id}",
                 headers={"Authorization": f"Bot {token}"},
             )
+            role_applied = gave.status_code == 204
         if added.status_code not in (201, 204):
             _log(f"[vault] join {added.status_code} guild={guild_id}")
+        elif role_applied:
+            await _rest_remove_unverified(http, token, guild_id, str(user["id"]), cfg, role_id)
     return _vault_page("Verified", f"You're in, {name}. You can close this and go back to Discord.")
