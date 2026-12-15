@@ -1605,26 +1605,78 @@ _ADVERTISEMENT_DESCRIPTION = (
 )
 
 
-@tree.command(name="advertisement", description="Post the promo embed once in a channel.")
-@app_commands.describe(channel="Channel to post the promo in.")
-@guild_only()
-@needs_auth()
-async def advertisement_cmd(interaction: discord.Interaction, channel: discord.TextChannel):
-    embed = discord.Embed(
+def _advertisement_embed() -> discord.Embed:
+    return discord.Embed(
         title="👑 Daddy Raid Bot",
         description=_ADVERTISEMENT_DESCRIPTION,
         color=0x007AFF,
     )
+
+
+class AdvertisementView(discord.ui.View):
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=120)
+        self.owner_id = owner_id
+        self.used = False
+        self.message = None
+
+    async def on_timeout(self) -> None:
+        if self.used or self.message is None:
+            return
+        self.used = True
+        for child in self.children:
+            child.disabled = True
+        try:
+            await self.message.edit(view=self)
+        except Exception:
+            pass
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("This isn't yours.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Send", style=discord.ButtonStyle.success)
+    async def send(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.used:
+            await interaction.response.send_message("Already used.", ephemeral=True)
+            return
+        self.used = True
+        self.stop()
+        await interaction.response.defer()
+        try:
+            await interaction.followup.send(embed=_advertisement_embed(), ephemeral=False)
+        except Exception as exc:
+            _log(f"[advertisement] post failed: {type(exc).__name__}")
+            try:
+                await interaction.edit_original_response(content="Could not post.", embed=None, view=None)
+            except Exception as edit_exc:
+                _log(f"[advertisement] preview edit failed: {type(edit_exc).__name__}")
+            return
+        try:
+            await interaction.edit_original_response(content="Sent ✅", embed=None, view=None)
+        except Exception as exc:
+            _log(f"[advertisement] preview edit failed: {type(exc).__name__}")
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.used:
+            await interaction.response.send_message("Already used.", ephemeral=True)
+            return
+        self.used = True
+        self.stop()
+        await interaction.response.edit_message(content="Cancelled", embed=None, view=None)
+
+
+@tree.command(name="advertisement", description="Preview the promo embed, then post it once.")
+async def advertisement_cmd(interaction: discord.Interaction):
+    view = AdvertisementView(interaction.user.id)
+    await interaction.response.send_message(embed=_advertisement_embed(), view=view, ephemeral=True)
     try:
-        await channel.send(embed=embed)
-    except discord.Forbidden:
-        await _reply(interaction, _err("Missing permission to post in that channel."))
-        return
-    except discord.HTTPException as exc:
-        _log(f"[advertisement] post failed: {exc}")
-        await _reply(interaction, _err("Could not post the embed."))
-        return
-    await _reply(interaction, _ok("Posted."))
+        view.message = await interaction.original_response()
+    except Exception:
+        pass
 
 
 @tree.command(name="poll", description="Post a yes or no poll. It does not say who made it.")
