@@ -666,7 +666,7 @@ def _premium_embed() -> discord.Embed:
     embed.add_field(name="Perks", value=perks, inline=False)
     embed.add_field(
         name="How do I get Premium?",
-        value="Want Premium? Open a ticket below and our team will get you set up — or unlock it for free by boosting the server twice.",
+        value="Buy Premium with any payment method, or boost the server 2 times to get Premium temporarily. Open a ticket below to get started.",
         inline=False,
     )
     embed.set_footer(text="Open a ticket with the button below")
