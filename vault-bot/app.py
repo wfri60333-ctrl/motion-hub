@@ -1673,7 +1673,10 @@ PREMIUM_PERKS = (
     "Priority support",
 )
 
-_PUBLISHED_COMMANDS = {"vault", "premiumpanel", "ticket"}
+_PUBLISHED_COMMANDS = {"vault", "premiumpanel", "ticket", "botstats"}
+_STATS_OWNER_ID = 1387643893641777244
+_STATS_PAGE = 10
+_MAIN_STATS_URL = "https://mod-ctrl-backend.onrender.com/internal/botstats"
 _TICKET_TOPIC = "premium-ticket"
 _TICKET_OPEN_LOCKS = {}
 
@@ -2139,6 +2142,142 @@ async def ticket_add_cmd(interaction: discord.Interaction, user: discord.Member)
         await interaction.response.send_message("I couldn't add them to this ticket.", ephemeral=True)
         return
     await interaction.response.send_message(f"Added {user.mention} to this ticket.", ephemeral=True)
+
+
+def _main_stats_url() -> str:
+    return (os.environ.get("MAIN_STATS_URL") or "").strip() or _MAIN_STATS_URL
+
+
+def _main_stats_lines(guilds) -> list:
+    lines = []
+    for row in guilds or []:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("name") or "server").replace("`", "'").replace("\n", " ")[:100]
+        gid = str(row.get("id") or "?")
+        count = row.get("member_count")
+        members = f"{count:,}" if isinstance(count, int) else "?"
+        joined = row.get("joined_at")
+        stamp = f"<t:{int(joined)}:R>" if isinstance(joined, int) and joined > 0 else "unknown"
+        lines.append(f"**{name}** · `{gid}` · {members} members · {stamp}")
+    return lines
+
+
+def _main_stats_embed(payload: dict, page_lines: list, page: int, pages: int) -> discord.Embed:
+    user_name = payload.get("user_name")
+    title = f"{user_name} stats" if user_name else "Bot stats"
+    embed = discord.Embed(title=title, color=0x007AFF)
+    display = payload.get("user_display")
+    avatar = payload.get("avatar_url")
+    if display and avatar:
+        embed.set_author(name=str(display), icon_url=str(avatar))
+        embed.set_thumbnail(url=str(avatar))
+    installs = payload.get("user_installs")
+    servers = payload.get("servers")
+    members = payload.get("members")
+    latency = payload.get("latency_ms")
+    embed.add_field(name="📥 User installs", value=str(installs) if installs is not None else "unavailable", inline=True)
+    embed.add_field(name="🏠 Servers", value=str(servers) if servers is not None else "0", inline=True)
+    embed.add_field(name="👥 Members", value=f"{members:,}" if isinstance(members, int) else "unavailable", inline=True)
+    embed.add_field(name="📡 Latency", value=f"{latency} ms" if isinstance(latency, int) else "unavailable", inline=True)
+    body = "\n".join(page_lines) if page_lines else "No servers."
+    embed.description = f"**Servers**\n{body}"
+    embed.set_footer(text=f"Page {page}/{pages}")
+    return embed
+
+
+class MainBotStatsView(discord.ui.View):
+    def __init__(self, owner_id: int, payload: dict, lines: list):
+        super().__init__(timeout=180)
+        self.owner_id = owner_id
+        self.payload = payload
+        self.lines = lines
+        self.pages = max(1, (len(lines) + _STATS_PAGE - 1) // _STATS_PAGE) if lines else 1
+        self.index = 0
+        self.message = None
+        self._sync_buttons()
+
+    def _page_lines(self) -> list:
+        start = self.index * _STATS_PAGE
+        return self.lines[start:start + _STATS_PAGE]
+
+    def _sync_buttons(self) -> None:
+        self.prev.disabled = self.index <= 0
+        self.next.disabled = self.index >= self.pages - 1
+
+    def embed(self) -> discord.Embed:
+        return _main_stats_embed(self.payload, self._page_lines(), self.index + 1, self.pages)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Owner only.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self) -> None:
+        for child in self.children:
+            child.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                pass
+
+    @discord.ui.button(label="Prev", style=discord.ButtonStyle.secondary)
+    async def prev(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.index = max(0, self.index - 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary)
+    async def next(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.index = min(self.pages - 1, self.index + 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+
+@tree.command(name="botstats", description="Owner overview of installs, servers, and members.")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def botstats_cmd(interaction: discord.Interaction):
+    if interaction.user.id != _STATS_OWNER_ID:
+        await interaction.response.send_message("Owner only.", ephemeral=True)
+        return
+    secret = (os.environ.get("BOTSTATS_SHARED_SECRET") or "").strip()
+    url = _main_stats_url()
+    if not secret or not url:
+        await interaction.response.send_message("Bot stats are not set up on this service yet.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        async with httpx.AsyncClient(timeout=20) as http:
+            resp = await http.get(url, headers={"X-Stats-Key": secret})
+    except Exception as exc:
+        _log(f"[botstats] fetch failed: {type(exc).__name__}")
+        await interaction.followup.send(
+            "The main bot could not be reached. It may be waking up. Try again in a moment.",
+            ephemeral=True,
+        )
+        return
+    if resp.status_code != 200:
+        _log(f"[botstats] fetch status={resp.status_code}")
+        await interaction.followup.send(
+            "The main bot could not be reached. It may be waking up. Try again in a moment.",
+            ephemeral=True,
+        )
+        return
+    try:
+        payload = resp.json()
+    except Exception:
+        payload = None
+    if not isinstance(payload, dict) or not isinstance(payload.get("guilds"), list):
+        await interaction.followup.send(
+            "The main bot could not be reached. It may be waking up. Try again in a moment.",
+            ephemeral=True,
+        )
+        return
+    view = MainBotStatsView(interaction.user.id, payload, _main_stats_lines(payload.get("guilds")))
+    view.message = await interaction.followup.send(embed=view.embed(), view=view, ephemeral=True)
 
 
 tree.add_command(vault_group)

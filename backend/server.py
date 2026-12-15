@@ -2,6 +2,7 @@
 Discord Moderation Bot - Backend Control API
 Manages the bot subprocess, config, logs, and audit trail.
 """
+import hmac
 import os
 import sys
 import signal
@@ -1180,6 +1181,42 @@ async def verify_key(request: Request, script_id: Optional[str] = None, loader_i
 
 
 app.include_router(api_router)
+
+
+def _stats_key_ok(presented: str) -> bool:
+    expected = (os.environ.get("BOTSTATS_SHARED_SECRET") or "").strip()
+    if not expected or not presented:
+        return False
+    try:
+        return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+    except Exception:
+        return False
+
+
+@app.get("/internal/botstats")
+async def internal_botstats(request: Request):
+    if not _stats_key_ok(request.headers.get("x-stats-key", "")):
+        raise HTTPException(status_code=403, detail="forbidden")
+    raw = (os.environ.get("BOTSTATS_LOCAL_PORT") or "8766").strip()
+    port = raw if raw.isdigit() else "8766"
+    try:
+        async with _httpx_v.AsyncClient(timeout=15) as http:
+            resp = await http.get(
+                f"http://127.0.0.1:{port}/internal/botstats",
+                headers={"X-Stats-Key": request.headers.get("x-stats-key", "")},
+            )
+    except Exception as exc:
+        logger.info("[botstats] local lookup failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="unavailable")
+    if resp.status_code != 200:
+        raise HTTPException(status_code=503, detail="unavailable")
+    try:
+        payload = resp.json()
+    except Exception:
+        raise HTTPException(status_code=503, detail="unavailable")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=503, detail="unavailable")
+    return payload
 
 
 # ============= DISCORD OAUTH2 VERIFY / RESTORE =============

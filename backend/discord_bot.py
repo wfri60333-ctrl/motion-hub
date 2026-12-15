@@ -2,6 +2,7 @@
 Discord Moderation Bot — MOD_CTRL
 50+ slash commands. See COMMAND_LIST in server.py for the full registry.
 """
+import hmac
 import os
 import re
 import sys
@@ -16,6 +17,7 @@ from collections import defaultdict, deque
 import discord
 from discord import app_commands
 import httpx
+from aiohttp import web as _aio_web
 from motor.motor_asyncio import AsyncIOMotorClient
 
 # ---------- ENV ----------
@@ -369,6 +371,10 @@ async def on_ready():
     except Exception as e:
         _log(f"[vault-view] failed: {e}")
     await _push_runtime()
+    try:
+        await _start_stats_listener()
+    except Exception as exc:
+        _log(f"[botstats] listener failed: {type(exc).__name__}")
     _preload_shot_fonts()
     try:
         await _hub()
@@ -1227,147 +1233,94 @@ async def move_cmd(interaction: discord.Interaction, user: discord.Member,
 
 
 # ============= INFO =============
-_STATS_PAGE = 10
+_STATS_LISTENER = False
 
 
-def _stats_owner_ids(info) -> set:
-    ids = {BOT_OWNER_ID}
-    if info is None:
-        return ids
-    owner = getattr(info, "owner", None)
-    if getattr(owner, "id", None):
-        ids.add(owner.id)
-    team = getattr(info, "team", None)
-    if team is not None:
-        if getattr(team, "owner_id", None):
-            ids.add(team.owner_id)
-        for member in getattr(team, "members", []) or []:
-            if getattr(member, "id", None):
-                ids.add(member.id)
-    return ids
-
-
-def _joined_stamp(guild) -> str:
-    me = getattr(guild, "me", None)
-    joined = getattr(me, "joined_at", None) if me is not None else None
-    if joined is None:
-        return "unknown"
+def _stats_key_ok(presented: str) -> bool:
+    expected = (os.environ.get("BOTSTATS_SHARED_SECRET") or "").strip()
+    if not expected or not presented:
+        return False
     try:
-        return f"<t:{int(joined.timestamp())}:R>"
+        return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
     except Exception:
-        return "unknown"
+        return False
 
 
-def _server_lines(guilds) -> List[str]:
-    ordered = sorted(guilds, key=lambda guild: guild.member_count or 0, reverse=True)
-    lines = []
-    for guild in ordered:
-        name = (getattr(guild, "name", None) or "server").replace("`", "'").replace("\n", " ")[:100]
-        count = guild.member_count
-        members = f"{count:,}" if isinstance(count, int) else "?"
-        lines.append(f"**{name}** · `{guild.id}` · {members} members · {_joined_stamp(guild)}")
-    return lines
-
-
-def _stats_embed(bot, info, page_lines: List[str], page: int, pages: int) -> discord.Embed:
-    user = getattr(bot, "user", None)
-    title = f"{user.name} stats" if user is not None else "Bot stats"
-    embed = discord.Embed(title=title, color=0x007AFF)
-    if user is not None:
-        avatar = user.display_avatar.url
-        embed.set_author(name=str(user), icon_url=avatar)
-        embed.set_thumbnail(url=avatar)
+async def _collect_botstats() -> dict:
+    info = None
+    try:
+        info = await client.application_info()
+    except Exception as exc:
+        _log(f"[botstats] application info failed: {type(exc).__name__}")
+    user = client.user
     installs = getattr(info, "approximate_user_install_count", None) if info is not None else None
     guild_count = getattr(info, "approximate_guild_count", None) if info is not None else None
     if not guild_count:
-        guild_count = len(getattr(bot, "guilds", []) or [])
+        guild_count = len(client.guilds)
     total = 0
     known = False
-    for guild in getattr(bot, "guilds", []) or []:
-        if isinstance(guild.member_count, int):
-            total += guild.member_count
+    guilds = []
+    for guild in client.guilds:
+        count = guild.member_count if isinstance(guild.member_count, int) else None
+        if count is not None:
+            total += count
             known = True
-    try:
-        latency = f"{round(float(bot.latency) * 1000)} ms"
-    except Exception:
-        latency = "unavailable"
-    embed.add_field(name="📥 User installs", value=str(installs) if installs is not None else "unavailable", inline=True)
-    embed.add_field(name="🏠 Servers", value=str(guild_count), inline=True)
-    embed.add_field(name="👥 Members", value=f"{total:,}" if known else "unavailable", inline=True)
-    embed.add_field(name="📡 Latency", value=latency, inline=True)
-    body = "\n".join(page_lines) if page_lines else "No servers."
-    embed.description = f"**Servers**\n{body}"
-    embed.set_footer(text=f"Page {page}/{pages}")
-    return embed
-
-
-class BotStatsView(discord.ui.View):
-    def __init__(self, owner_id: int, bot, info, lines: List[str]):
-        super().__init__(timeout=180)
-        self.owner_id = owner_id
-        self.bot = bot
-        self.info = info
-        self.lines = lines
-        self.pages = max(1, (len(lines) + _STATS_PAGE - 1) // _STATS_PAGE) if lines else 1
-        self.index = 0
-        self.message = None
-        self._sync_buttons()
-
-    def _page_lines(self) -> List[str]:
-        start = self.index * _STATS_PAGE
-        return self.lines[start:start + _STATS_PAGE]
-
-    def _sync_buttons(self) -> None:
-        self.prev.disabled = self.index <= 0
-        self.next.disabled = self.index >= self.pages - 1
-
-    def embed(self) -> discord.Embed:
-        return _stats_embed(self.bot, self.info, self._page_lines(), self.index + 1, self.pages)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.owner_id:
-            await interaction.response.send_message("Owner only.", ephemeral=True)
-            return False
-        return True
-
-    async def on_timeout(self) -> None:
-        for child in self.children:
-            child.disabled = True
-        if self.message is not None:
+        me = getattr(guild, "me", None)
+        joined = getattr(me, "joined_at", None) if me is not None else None
+        joined_unix = None
+        if joined is not None:
             try:
-                await self.message.edit(view=self)
+                joined_unix = int(joined.timestamp())
             except Exception:
-                pass
-
-    @discord.ui.button(label="Prev", style=discord.ButtonStyle.secondary)
-    async def prev(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.index = max(0, self.index - 1)
-        self._sync_buttons()
-        await interaction.response.edit_message(embed=self.embed(), view=self)
-
-    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary)
-    async def next(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.index = min(self.pages - 1, self.index + 1)
-        self._sync_buttons()
-        await interaction.response.edit_message(embed=self.embed(), view=self)
-
-
-@tree.command(name="botstats", description="Owner overview of installs, servers, and members.")
-@app_commands.allowed_installs(guilds=True, users=True)
-@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-async def botstats_cmd(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    info = None
+                joined_unix = None
+        name = (getattr(guild, "name", None) or "server").replace("`", "'").replace("\n", " ")[:100]
+        guilds.append({
+            "name": name,
+            "id": str(guild.id),
+            "member_count": count,
+            "joined_at": joined_unix,
+        })
+    guilds.sort(key=lambda row: row["member_count"] or 0, reverse=True)
     try:
-        info = await interaction.client.application_info()
-    except Exception as exc:
-        _log(f"[botstats] application info failed: {type(exc).__name__}")
-    if interaction.user.id not in _stats_owner_ids(info):
-        await interaction.followup.send("Owner only.", ephemeral=True)
+        latency = round(float(client.latency) * 1000)
+    except Exception:
+        latency = None
+    return {
+        "user_name": user.name if user is not None else None,
+        "user_display": str(user) if user is not None else None,
+        "avatar_url": user.display_avatar.url if user is not None else None,
+        "user_installs": installs,
+        "servers": int(guild_count or 0),
+        "members": total if known else None,
+        "latency_ms": latency,
+        "guilds": guilds,
+    }
+
+
+async def _start_stats_listener() -> None:
+    global _STATS_LISTENER
+    if _STATS_LISTENER:
         return
-    lines = _server_lines(list(interaction.client.guilds))
-    view = BotStatsView(interaction.user.id, interaction.client, info, lines)
-    view.message = await interaction.followup.send(embed=view.embed(), view=view, ephemeral=True)
+    raw = (os.environ.get("BOTSTATS_LOCAL_PORT") or "8766").strip()
+    port = int(raw) if raw.isdigit() else 8766
+
+    async def _handle(request):
+        if not _stats_key_ok(request.headers.get("X-Stats-Key", "")):
+            return _aio_web.Response(status=403, text="forbidden")
+        try:
+            payload = await _collect_botstats()
+        except Exception as exc:
+            _log(f"[botstats] collect failed: {type(exc).__name__}")
+            return _aio_web.json_response({"detail": "unavailable"}, status=503)
+        return _aio_web.json_response(payload)
+
+    site_app = _aio_web.Application()
+    site_app.router.add_get("/internal/botstats", _handle)
+    runner = _aio_web.AppRunner(site_app)
+    await runner.setup()
+    await _aio_web.TCPSite(runner, "127.0.0.1", port).start()
+    _STATS_LISTENER = True
+    _log(f"[botstats] listening on 127.0.0.1:{port}")
 
 
 @tree.command(name="uptime", description="Show bot uptime.")
