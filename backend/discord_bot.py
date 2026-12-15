@@ -40,6 +40,19 @@ BOT_OWNER_ID = 1387643893641777244
 # Discord error code for "that user is not in this guild".
 _UNKNOWN_MEMBER = 10007
 
+BOT_BIO = (
+    "👑 Rising Raid Bot — Daddy Daddy Bot Bot\n"
+    "⚡ Fast • 🛡️ Reliable • 🕑 24/7 Online\n"
+    "➕ 100+ Commands | 💸 Bot is Free & Paid\n"
+    "🎮 Fun, Moderation & Utility Tools\n"
+    "\n"
+    "👤 Owner: @nnxtro\n"
+    "🌐 Main: https://discord.gg/nsRn7eFKBH\n"
+    "\n"
+    "➡️ Add me to your server or apps & use /help to get started!"
+)
+_BIO_DONE = False
+
 # When running standalone (on bot-hosting.net etc.), the backend is unreachable
 STANDALONE = os.environ.get("STANDALONE", "").lower() in ("1", "true", "yes")
 
@@ -260,6 +273,77 @@ def _ok(msg: str) -> str:
     return f"✅ {msg}"
 
 
+def _bio_text() -> str:
+    text = BOT_BIO
+    if len(text) > 400:
+        _log(f"[bio] description is {len(text)} chars; trimming to 400")
+        return text[:400]
+    return text
+
+
+def _retry_after(response) -> float:
+    value = 1.0
+    try:
+        body = response.json()
+        if isinstance(body, dict) and body.get("retry_after") is not None:
+            value = float(body["retry_after"])
+    except Exception:
+        value = 1.0
+    if value < 0:
+        value = 0.0
+    if value > 60:
+        value = 60.0
+    return value
+
+
+async def _apply_bot_bio() -> None:
+    """Set the application bio once. Never raises and never logs the token."""
+    global _BIO_DONE
+    if _BIO_DONE:
+        return
+    _BIO_DONE = True
+    if not TOKEN:
+        _log("[bio] failed: token unset")
+        return
+    text = _bio_text()
+    url = "https://discord.com/api/v10/applications/@me"
+    headers = {"Authorization": f"Bot {TOKEN}", "Content-Type": "application/json"}
+    retried = False
+    try:
+        async with httpx.AsyncClient(timeout=15) as http:
+            while True:
+                current = await http.get(url, headers=headers)
+                if current.status_code == 429 and not retried:
+                    retried = True
+                    _log("[bio] rate limited, retrying once")
+                    await asyncio.sleep(_retry_after(current))
+                    continue
+                if current.status_code != 200:
+                    _log(f"[bio] failed status={current.status_code}")
+                    return
+                try:
+                    description = (current.json() or {}).get("description") or ""
+                except Exception:
+                    _log("[bio] failed")
+                    return
+                if description == text:
+                    _log("[bio] already set")
+                    return
+                updated = await http.patch(url, headers=headers, json={"description": text})
+                if updated.status_code == 429 and not retried:
+                    retried = True
+                    _log("[bio] rate limited, retrying once")
+                    await asyncio.sleep(_retry_after(updated))
+                    continue
+                if updated.status_code in (200, 204):
+                    _log("[bio] updated")
+                else:
+                    _log(f"[bio] failed status={updated.status_code}")
+                return
+    except Exception as exc:
+        _log(f"[bio] failed: {type(exc).__name__}")
+
+
 # ============= EVENTS =============
 @client.event
 async def on_ready():
@@ -297,6 +381,10 @@ async def on_ready():
         asyncio.create_task(_sync_commands())
     except Exception as exc:
         _log(f"[sync] {exc}")
+    try:
+        asyncio.create_task(_apply_bot_bio())
+    except Exception as exc:
+        _log(f"[bio] failed: {type(exc).__name__}")
     
         
 

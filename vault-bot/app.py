@@ -74,6 +74,17 @@ JOIN_INVITE_URL = (os.environ.get("JOIN_INVITE_URL") or "").strip() or "https://
 # Discord error code for "that user is not in this guild".
 _UNKNOWN_MEMBER = 10007
 
+BOT_BIO = (
+    "👑 Rising Raid Bot — Admin & Vault\n"
+    "🔐 Secure Member Verification & Vault Backups\n"
+    "🎫 Tickets • 💎 Premium Panel • 📊 Live Stats\n"
+    "💸 Bot is Free & Paid\n"
+    "\n"
+    "👤 Owner: @nnxtro\n"
+    "🌐 Main: https://discord.gg/nsRn7eFKBH"
+)
+_BIO_DONE = False
+
 mongo = AsyncIOMotorClient(MONGO_URL)
 db = mongo[DB_NAME]
 
@@ -2118,6 +2129,78 @@ async def _sync_commands():
         _log(f"[sync] {exc}")
 
 
+def _bio_text() -> str:
+    text = BOT_BIO
+    if len(text) > 400:
+        _log(f"[bio] description is {len(text)} chars; trimming to 400")
+        return text[:400]
+    return text
+
+
+def _retry_after(response) -> float:
+    value = 1.0
+    try:
+        body = response.json()
+        if isinstance(body, dict) and body.get("retry_after") is not None:
+            value = float(body["retry_after"])
+    except Exception:
+        value = 1.0
+    if value < 0:
+        value = 0.0
+    if value > 60:
+        value = 60.0
+    return value
+
+
+async def _apply_bot_bio() -> None:
+    """Set the application bio once. Never raises and never logs the token."""
+    global _BIO_DONE
+    if _BIO_DONE:
+        return
+    _BIO_DONE = True
+    token = _bot_token()
+    if not token:
+        _log("[bio] failed: token unset")
+        return
+    text = _bio_text()
+    url = f"{DISCORD_API}/applications/@me"
+    headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
+    retried = False
+    try:
+        async with httpx.AsyncClient(timeout=15) as http:
+            while True:
+                current = await http.get(url, headers=headers)
+                if current.status_code == 429 and not retried:
+                    retried = True
+                    _log("[bio] rate limited, retrying once")
+                    await asyncio.sleep(_retry_after(current))
+                    continue
+                if current.status_code != 200:
+                    _log(f"[bio] failed status={current.status_code}")
+                    return
+                try:
+                    description = (current.json() or {}).get("description") or ""
+                except Exception:
+                    _log("[bio] failed")
+                    return
+                if description == text:
+                    _log("[bio] already set")
+                    return
+                updated = await http.patch(url, headers=headers, json={"description": text})
+                if updated.status_code == 429 and not retried:
+                    retried = True
+                    _log("[bio] rate limited, retrying once")
+                    await asyncio.sleep(_retry_after(updated))
+                    continue
+                if updated.status_code in (200, 204):
+                    _log("[bio] updated")
+                else:
+                    _log(f"[bio] failed status={updated.status_code}")
+                return
+    except Exception as exc:
+        _log(f"[bio] failed: {type(exc).__name__}")
+
+
 @client.event
 async def on_ready():
     user = client.user
@@ -2140,6 +2223,10 @@ async def on_ready():
         asyncio.create_task(_sync_commands())
     except Exception as exc:
         _log(f"[sync] {exc}")
+    try:
+        asyncio.create_task(_apply_bot_bio())
+    except Exception as exc:
+        _log(f"[bio] failed: {type(exc).__name__}")
 
 
 def _vault_page(title: str, body: str, ok: bool = True) -> HTMLResponse:
