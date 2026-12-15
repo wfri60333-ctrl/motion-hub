@@ -149,13 +149,7 @@ COMMAND_CATEGORY: Dict[str, str] = {
     "purge": "moderation", "snipe": "moderation", "banlist": "moderation",
     # channel
     "lock": "channel", "unlock": "channel", "hide": "channel", "show": "channel",
-    "slowmode": "channel", "rename": "channel", "topic": "channel", "nsfw": "channel",
-    "clone": "channel", "createchannel": "channel", "deletechannel": "channel", "channelinfo": "channel",
-    # role
-    "addrole": "role", "removerole": "role", "createrole": "role", "deleterole": "role",
-    "rolecolor": "role", "roleinfo": "role", "rolelist": "role",
-    # nickname
-    "nick": "nickname", "resetnick": "nickname",
+    "slowmode": "channel", "channelinfo": "channel",
     # voice
     "vmute": "voice", "vunmute": "voice", "deafen": "voice", "undeafen": "voice",
     "disconnect": "voice", "move": "voice",
@@ -798,164 +792,115 @@ async def slowmode_cmd(interaction: discord.Interaction, seconds: int):
     await _reply(interaction, _ok(f"Slowmode set to {seconds}s."), ephemeral=False)
 
 
-@tree.command(name="rename", description="Rename this channel.")
-@guild_only()
-@needs_auth()
-async def rename_cmd(interaction: discord.Interaction, new_name: str):
-    await interaction.channel.edit(name=new_name, reason=f"Rename by {interaction.user}")
-    await _reply(interaction, _ok(f"Renamed to `{new_name}`"), ephemeral=False)
+# ---------- /setupchannels layout ----------
+import unicodedata as _unicodedata
+import re as _re
+
+_SETUP_CATEGORY_DOT = "\u30fb"          # katakana middle dot
+_SETUP_CHANNEL_PREFIX = "\u00bb\u02dd"  # "»˝"
+# Discord turns a normal space in a text channel name into "-", so a Unicode
+# space (U+2005, four-per-em space) separates the prefix from the name.
+_SETUP_SEPARATOR = "\u2005"
+_SETUP_LAYOUT = [
+    ("IMPORTANT", [("News", "text"), ("SupTickets", "text"), ("Backup", "text"),
+                   ("StaffPost", "text"), ("HallOfShame", "text")]),
+    ("BOT/TOOLS", [("FAQ", "forum"), ("Bot", "text"), ("BotStatus", "text"),
+                   ("Premium", "text"), ("GithubLogs", "text")]),
+    ("CHAT", [("Suggestions", "forum"), ("Bugs", "forum"), ("Reviews", "text"),
+              ("Talking", "text"), ("Media", "text"), ("Cmds", "text")]),
+]
 
 
-@tree.command(name="topic", description="Set the topic of this channel.")
+def _setup_category_name(label: str) -> str:
+    return f"{_SETUP_CATEGORY_DOT}{label}{_SETUP_CATEGORY_DOT}"
+
+
+def _setup_channel_name(label: str) -> str:
+    return f"{_SETUP_CHANNEL_PREFIX}{_SETUP_SEPARATOR}{label}"
+
+
+def _setup_norm(name: str) -> str:
+    """Normalise a name for comparison (case, dashes and unicode spaces ignored)."""
+    s = _unicodedata.normalize("NFKC", name).casefold()
+    return _re.sub(r"[\s\-_]+", " ", s).strip()
+
+
+@tree.command(name="setupchannels", description="Create all the server's categories and channels.")
 @guild_only()
-@needs_auth()
-async def topic_cmd(interaction: discord.Interaction, text: str):
-    if not isinstance(interaction.channel, discord.TextChannel):
-        await _reply(interaction, _err("Not a text channel."))
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_channels=True)
+async def setupchannels_cmd(interaction: discord.Interaction):
+    guild = interaction.guild
+    await interaction.response.defer(ephemeral=True, thinking=True)
+
+    if not interaction.permissions.manage_channels:
+        await _reply(interaction, _err("You need the **Manage Channels** permission to use this."))
         return
-    await interaction.channel.edit(topic=text)
-    await _reply(interaction, _ok("Topic updated."))
-
-
-@tree.command(name="nsfw", description="Toggle NSFW on this channel.")
-@guild_only()
-@needs_auth()
-async def nsfw_cmd(interaction: discord.Interaction):
-    if not isinstance(interaction.channel, discord.TextChannel):
-        await _reply(interaction, _err("Not a text channel."))
+    me = guild.me
+    if me is None or not me.guild_permissions.manage_channels:
+        await _reply(interaction, _err(
+            "I need the **Manage Channels** permission in this server. "
+            "Give my role that permission and try again."))
         return
-    new = not interaction.channel.is_nsfw()
-    await interaction.channel.edit(nsfw=new)
-    await _reply(interaction, _ok(f"NSFW set to {new}."))
 
+    created: List[str] = []
+    skipped: List[str] = []
+    failed: List[str] = []
+    notes: List[str] = []
+    reason = f"/setupchannels by {interaction.user}"
 
-@tree.command(name="clone", description="Clone this channel (preserves permissions).")
-@guild_only()
-@needs_auth()
-async def clone_cmd(interaction: discord.Interaction):
-    new_ch = await interaction.channel.clone(reason=f"Clone by {interaction.user}")
-    await _reply(interaction, _ok(f"Cloned to {new_ch.mention}"))
-
-
-@tree.command(name="createchannel", description="Create a new text channel.")
-@guild_only()
-@needs_auth()
-async def createchannel_cmd(interaction: discord.Interaction, name: str,
-                            category: Optional[discord.CategoryChannel] = None):
-    ch = await interaction.guild.create_text_channel(name=name, category=category,
-                                                     reason=f"Create by {interaction.user}")
-    await _reply(interaction, _ok(f"Created {ch.mention}"))
-
-
-@tree.command(name="deletechannel", description="Delete a channel.")
-@guild_only()
-@needs_auth()
-async def deletechannel_cmd(interaction: discord.Interaction, channel: discord.abc.GuildChannel):
-    name = channel.name
-    await channel.delete(reason=f"Delete by {interaction.user}")
-    await _reply(interaction, _ok(f"Deleted `#{name}`"))
-
-
-# ============= ROLE MANAGEMENT =============
-@tree.command(name="addrole", description="Add a role to a member.")
-@guild_only()
-@needs_auth()
-async def addrole_cmd(interaction: discord.Interaction, user: discord.Member, role: discord.Role):
     try:
-        await user.add_roles(role, reason=f"By {interaction.user}")
-        await _reply(interaction, _ok(f"Added {role.mention} to {user.mention}"), ephemeral=False)
-    except discord.Forbidden:
-        await _reply(interaction, _err("Missing permission or role hierarchy."))
+        for cat_label, channels in _SETUP_LAYOUT:
+            cat_name = _setup_category_name(cat_label)
+            category = next((c for c in guild.categories if _setup_norm(c.name) == _setup_norm(cat_name)), None)
+            if category is not None:
+                skipped.append(f"category {category.name}")
+            else:
+                try:
+                    category = await guild.create_category(cat_name, reason=reason)
+                    created.append(f"category {category.name}")
+                except discord.HTTPException as e:
+                    failed.append(f"category {cat_name}: {e.text or e}")
+                    continue
 
+            for label, kind in channels:
+                wanted = _setup_channel_name(label)
+                if any(_setup_norm(c.name) == _setup_norm(wanted) for c in category.channels):
+                    skipped.append(wanted)
+                    continue
+                try:
+                    if kind == "forum":
+                        try:
+                            ch = await guild.create_forum(wanted, category=category, reason=reason)
+                        except (discord.HTTPException, discord.Forbidden) as fe:
+                            if isinstance(fe, discord.Forbidden) and "permission" in str(fe).lower():
+                                raise
+                            # Servers without Community enabled can't have forums: fall back to text.
+                            ch = await guild.create_text_channel(wanted, category=category, reason=reason)
+                            notes.append(f"{label}: forum not available ({fe.text or fe}), made a text channel instead")
+                    else:
+                        ch = await guild.create_text_channel(wanted, category=category, reason=reason)
+                    created.append(f"{ch.name} ({'forum' if isinstance(ch, discord.ForumChannel) else 'text'})")
+                except discord.Forbidden:
+                    failed.append(f"{wanted}: missing permissions")
+                except discord.HTTPException as e:
+                    failed.append(f"{wanted}: {e.text or e}")
+    except Exception as e:
+        _log(f"[setupchannels] unexpected error: {e}")
+        failed.append("unexpected error (see bot log)")
 
-@tree.command(name="removerole", description="Remove a role from a member.")
-@guild_only()
-@needs_auth()
-async def removerole_cmd(interaction: discord.Interaction, user: discord.Member, role: discord.Role):
-    try:
-        await user.remove_roles(role, reason=f"By {interaction.user}")
-        await _reply(interaction, _ok(f"Removed {role.mention} from {user.mention}"), ephemeral=False)
-    except discord.Forbidden:
-        await _reply(interaction, _err("Missing permission or role hierarchy."))
+    def _block(title: str, items: List[str]) -> str:
+        return f"**{title} ({len(items)})**\n" + ("\n".join(f"• {i}" for i in items) if items else "• none")
 
-
-@tree.command(name="createrole", description="Create a new role.")
-@guild_only()
-@needs_auth()
-async def createrole_cmd(interaction: discord.Interaction, name: str, color: Optional[str] = None):
-    kwargs = {"name": name, "reason": f"By {interaction.user}"}
-    if color:
-        try:
-            kwargs["colour"] = discord.Colour(int(color.lstrip("#"), 16))
-        except Exception:
-            pass
-    role = await interaction.guild.create_role(**kwargs)
-    await _reply(interaction, _ok(f"Created {role.mention}"))
-
-
-@tree.command(name="deleterole", description="Delete a role.")
-@guild_only()
-@needs_auth()
-async def deleterole_cmd(interaction: discord.Interaction, role: discord.Role):
-    name = role.name
-    await role.delete(reason=f"By {interaction.user}")
-    await _reply(interaction, _ok(f"Deleted role `@{name}`"))
-
-
-@tree.command(name="rolecolor", description="Change a role's color (hex like #FF3B30).")
-@guild_only()
-@needs_auth()
-async def rolecolor_cmd(interaction: discord.Interaction, role: discord.Role, color: str):
-    try:
-        c = discord.Colour(int(color.lstrip("#"), 16))
-    except Exception:
-        await _reply(interaction, _err("Invalid hex color."))
-        return
-    await role.edit(colour=c)
-    await _reply(interaction, _ok(f"{role.mention} recolored."))
-
-
-@tree.command(name="roleinfo", description="Show information about a role.")
-@guild_only()
-async def roleinfo_cmd(interaction: discord.Interaction, role: discord.Role):
-    e = discord.Embed(title=f"Role: {role.name}", color=role.colour)
-    e.add_field(name="ID", value=str(role.id))
-    e.add_field(name="Members", value=str(len(role.members)))
-    e.add_field(name="Color", value=str(role.colour))
-    e.add_field(name="Hoisted", value=str(role.hoist))
-    e.add_field(name="Mentionable", value=str(role.mentionable))
-    e.add_field(name="Position", value=str(role.position))
-    e.add_field(name="Created", value=role.created_at.strftime("%Y-%m-%d"))
-    await _reply(interaction, "", embed=e, ephemeral=False)
-
-
-@tree.command(name="rolelist", description="List all roles in this server.")
-@guild_only()
-async def rolelist_cmd(interaction: discord.Interaction):
-    roles = sorted(interaction.guild.roles, key=lambda r: -r.position)
-    lines = [f"`{i:>2}` {r.mention} — `{r.id}`" for i, r in enumerate(roles) if r.name != "@everyone"]
-    text = "\n".join(lines) or "(no roles)"
+    text = "\n\n".join([_block("Created", created), _block("Skipped (already exist)", skipped),
+                        _block("Failed", failed)])
+    if notes:
+        text += "\n\n" + _block("Notes", notes)
     if len(text) > 3900:
-        text = text[:3900] + "\n…"
-    e = discord.Embed(title=f"Roles ({len(roles)-1})", description=text, color=0x007AFF)
+        text = text[:3900] + "\n…(truncated)"
+    e = discord.Embed(title="Setup channels", description=text,
+                      color=0xFF3B30 if failed else 0x007AFF)
     await _reply(interaction, "", embed=e)
-
-
-# ============= NICKNAME =============
-@tree.command(name="nick", description="Change a member's nickname.")
-@guild_only()
-@needs_auth()
-async def nick_cmd(interaction: discord.Interaction, user: discord.Member, nickname: str):
-    await user.edit(nick=nickname, reason=f"By {interaction.user}")
-    await _reply(interaction, _ok(f"Nickname set for {user.mention}"), ephemeral=False)
-
-
-@tree.command(name="resetnick", description="Reset a member's nickname.")
-@guild_only()
-@needs_auth()
-async def resetnick_cmd(interaction: discord.Interaction, user: discord.Member):
-    await user.edit(nick=None, reason=f"By {interaction.user}")
-    await _reply(interaction, _ok(f"Nickname reset for {user.mention}"), ephemeral=False)
 
 
 # ============= VOICE =============
