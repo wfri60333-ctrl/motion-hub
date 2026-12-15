@@ -307,6 +307,8 @@ async def _sync_commands():
             "uptime", "serverinfo", "userinfo", "avatar", "pfp", "membercount", "channelinfo", "banlist", "invites",
             "embed", "poll", "remind", "setmodlog", "modlog", "autorole", "welcome", "addemoji", "deleteemoji",
             "panel", "whitelist", "revoke", "resethwid", "forceresethwid", "unlockkey", "perms", "keyinfo", "obfuscate",
+            "eightball", "roast", "rate", "ship", "coinflip", "rps", "joke", "compliment", "wyr", "fortune",
+            "choose", "mock", "reverse", "emojify",
         }
         for cmd in list(tree.get_commands()):
             if cmd.name.lower() in drop:
