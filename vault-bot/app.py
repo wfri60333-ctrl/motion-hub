@@ -70,7 +70,7 @@ db = mongo[DB_NAME]
 
 intents = discord.Intents.default()
 intents.guilds = True
-intents.members = True
+intents.members = False
 intents.message_content = False
 
 client = discord.Client(
