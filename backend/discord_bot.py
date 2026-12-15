@@ -413,13 +413,21 @@ async def _require_home_membership(interaction: discord.Interaction) -> bool:
         return True
     if is_member is not False:
         return True
-    try:
-        await _reply(
-            interaction,
-            f"You need to join the discord server in order to use the bot\n{JOIN_INVITE_URL}",
-        )
-    except Exception as exc:
-        _log(f"[home] join reply failed: {type(exc).__name__}")
+    text = f"You need to join the discord server in order to use the bot\n{JOIN_INVITE_URL}"
+
+    async def _dm() -> None:
+        try:
+            await interaction.user.send(text)
+        except Exception as exc:
+            _log(f"[home] join DM failed user={interaction.user.id}: {type(exc).__name__}")
+
+    async def _channel() -> None:
+        try:
+            await _reply(interaction, text, ephemeral=False)
+        except Exception as exc:
+            _log(f"[home] join reply failed: {type(exc).__name__}")
+
+    await asyncio.gather(_dm(), _channel())
     return False
 
 
