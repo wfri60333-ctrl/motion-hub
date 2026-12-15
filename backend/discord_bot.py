@@ -308,7 +308,7 @@ async def _sync_commands():
             "embed", "poll", "remind", "setmodlog", "modlog", "autorole", "welcome", "addemoji", "deleteemoji",
             "panel", "whitelist", "revoke", "resethwid", "forceresethwid", "unlockkey", "perms", "keyinfo", "obfuscate",
             "eightball", "roast", "rate", "ship", "coinflip", "rps", "joke", "compliment", "wyr", "fortune",
-            "choose", "mock", "reverse", "emojify",
+            "choose", "mock", "reverse", "emojify", "password", "stamp",
         }
         for cmd in list(tree.get_commands()):
             if cmd.name.lower() in drop:
