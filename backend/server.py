@@ -5,6 +5,7 @@ Manages the bot subprocess, config, logs, and audit trail.
 import os
 import sys
 import signal
+import time
 import asyncio
 import logging
 import subprocess
@@ -1189,6 +1190,16 @@ DISCORD_CLIENT_ID = os.environ.get("DISCORD_APP_ID", "").strip()
 DISCORD_CLIENT_SECRET = os.environ.get("DISCORD_CLIENT_SECRET", "").strip()
 DISCORD_BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 
+# Daddy Daddy | Raid Bots. Install links add the person to this server.
+_INVITE_HOME_RAW = (os.environ.get("HOME_GUILD_ID") or "").strip()
+HOME_GUILD_ID = _INVITE_HOME_RAW if _INVITE_HOME_RAW.isdigit() else "1487519752816427008"
+JOIN_INVITE_URL = (os.environ.get("JOIN_INVITE_URL") or "").strip() or "https://discord.gg/nsRn7eFKBH"
+INVITE_REDIRECT = "https://mod-ctrl-backend.onrender.com/invite/callback"
+_INVITE_APP_ID = "1521654504045543578"
+_INVITE_STATE_TTL = 600.0
+_INVITE_STATES = {}
+_INVITE_AVATAR = {"url": ""}
+
 
 class VerifySetupPayload(BaseModel):
     guild_id: str
@@ -1506,6 +1517,215 @@ async def vault_callback(code: str = "", state: str = "", error: str = ""):
         if added.status_code not in (201, 204):
             _push_log(f"[vault] join {added.status_code} guild={guild_id}")
     return _vault_page("Verified", f"You're in, {name}. You can close this and go back to Discord.")
+
+
+def _invite_client_id() -> str:
+    return os.environ.get("DISCORD_APP_ID", "").strip() or DISCORD_CLIENT_ID or _INVITE_APP_ID
+
+
+def _invite_secret() -> str:
+    return os.environ.get("DISCORD_CLIENT_SECRET", "").strip()
+
+
+async def _invite_bot_token() -> str:
+    env = os.environ.get("DISCORD_BOT_TOKEN", "").strip() or DISCORD_BOT_TOKEN
+    if env:
+        return env
+    try:
+        doc = await db.bot_config.find_one({}, {"_id": 0, "bot_token": 1})
+    except Exception:
+        return ""
+    return ((doc or {}).get("bot_token") or "").strip()
+
+
+def _invite_new_state(kind: str) -> str:
+    now = time.monotonic()
+    expired = [key for key, (exp, _kind) in _INVITE_STATES.items() if exp <= now]
+    for key in expired:
+        _INVITE_STATES.pop(key, None)
+    state = _secrets.token_urlsafe(24)
+    _INVITE_STATES[state] = (now + _INVITE_STATE_TTL, kind)
+    return state
+
+
+def _invite_take_state(state: str):
+    row = _INVITE_STATES.pop(state or "", None)
+    if not row:
+        return None
+    exp, kind = row
+    if exp <= time.monotonic():
+        return None
+    return kind
+
+
+def _invite_authorize_url(state: str, apps: bool) -> str:
+    from urllib.parse import quote
+    scope = "applications.commands identify guilds.join" if apps else "bot applications.commands identify guilds.join"
+    parts = [
+        f"client_id={quote(_invite_client_id(), safe='')}",
+        "response_type=code",
+        f"redirect_uri={quote(INVITE_REDIRECT, safe='')}",
+        f"scope={quote(scope, safe='')}",
+        f"integration_type={'1' if apps else '0'}",
+        f"state={quote(state, safe='')}",
+    ]
+    if not apps:
+        parts.append("permissions=8")
+    return "https://discord.com/oauth2/authorize?" + "&".join(parts)
+
+
+def _invite_page(title: str, message: str, *, ok: bool, retry: str = "", avatar: str = "", join_url: str = "") -> HTMLResponse:
+    def esc(value: str) -> str:
+        return (value or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+    accent = "#57F287" if ok else "#ED4245"
+    img = ""
+    if avatar.startswith("https://cdn.discordapp.com/"):
+        img = f'<img alt="" src="{esc(avatar)}" width="72" height="72" style="border-radius:50%;margin:0 auto 16px;display:block"/>'
+    button = ""
+    if ok and join_url:
+        button = f'<a href="{esc(join_url)}">Open the server</a>'
+    elif retry in ("/invite", "/invite/apps"):
+        button = f'<a href="{retry}">Try again</a>'
+    return HTMLResponse(f"""<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{esc(title)}</title>
+<style>
+body{{margin:0;background:#111214;color:#f2f3f5;font-family:system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center}}
+main{{max-width:440px;margin:24px;padding:32px 28px;background:#1e1f22;border-radius:16px;border-top:4px solid {accent};text-align:center;box-shadow:0 12px 40px rgba(0,0,0,.35)}}
+h1{{font-size:1.45rem;line-height:1.35;margin:0 0 12px}}
+p{{color:#b5bac1;line-height:1.5;margin:0}}
+a{{display:inline-block;margin-top:20px;background:#5865f2;color:#fff;text-decoration:none;padding:10px 16px;border-radius:8px;font-weight:600}}
+</style></head><body><main>{img}<h1>{esc(title)}</h1><p>{esc(message)}</p>{button}</main></body></html>""")
+
+
+def _invite_not_ready() -> HTMLResponse:
+    return _invite_page(
+        "Not configured yet",
+        "Install links are not configured yet. The server owner still needs to finish the Discord setup.",
+        ok=False,
+    )
+
+
+@app.get("/invite")
+async def invite_guild():
+    if not _invite_secret():
+        return _invite_not_ready()
+    return RedirectResponse(_invite_authorize_url(_invite_new_state("guild"), apps=False))
+
+
+@app.get("/invite/apps")
+async def invite_apps():
+    if not _invite_secret():
+        return _invite_not_ready()
+    return RedirectResponse(_invite_authorize_url(_invite_new_state("apps"), apps=True))
+
+
+async def _invite_avatar(http, token: str) -> str:
+    if _INVITE_AVATAR["url"]:
+        return _INVITE_AVATAR["url"]
+    try:
+        me = await http.get(f"{DISCORD_API}/users/@me", headers={"Authorization": f"Bot {token}"})
+    except Exception:
+        return ""
+    if me.status_code != 200:
+        return ""
+    try:
+        data = me.json() or {}
+    except Exception:
+        return ""
+    uid = str(data.get("id") or "")
+    avatar = data.get("avatar") or ""
+    if not uid.isdigit():
+        return ""
+    if avatar:
+        url = f"https://cdn.discordapp.com/avatars/{uid}/{avatar}.png?size=128"
+    else:
+        url = f"https://cdn.discordapp.com/embed/avatars/{(int(uid) >> 22) % 6}.png"
+    _INVITE_AVATAR["url"] = url
+    return url
+
+
+@app.get("/invite/callback", response_class=HTMLResponse)
+async def invite_callback(code: str = "", state: str = "", error: str = ""):
+    kind = _invite_take_state(state) if state else None
+    retry = "/invite/apps" if kind == "apps" else "/invite"
+    if error:
+        return _invite_page(
+            "Authorization cancelled",
+            "You cancelled Discord's authorization. Nothing was added.",
+            ok=False,
+            retry=retry,
+        )
+    if not kind:
+        return _invite_page("Link expired", "This install link expired. Start again.", ok=False, retry="/invite")
+    secret = _invite_secret()
+    client_id = _invite_client_id()
+    if not secret or not client_id:
+        return _invite_not_ready()
+    token = await _invite_bot_token()
+    if not token:
+        return _invite_page("Bot not ready", "The bot cannot add members yet.", ok=False, retry=retry)
+    if not code:
+        return _invite_page("Missing code", "Discord did not return a login code.", ok=False, retry=retry)
+    try:
+        async with _httpx_v.AsyncClient(timeout=20) as http:
+            tok = await http.post(
+                "https://discord.com/api/oauth2/token",
+                data={
+                    "client_id": client_id,
+                    "client_secret": secret,
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": INVITE_REDIRECT,
+                },
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            if tok.status_code >= 400:
+                _push_log(f"[invite] token exchange {tok.status_code}")
+                return _invite_page("Could not install", "Discord rejected the login. Try again.", ok=False, retry=retry)
+            try:
+                access = (tok.json() or {}).get("access_token") or ""
+            except Exception:
+                access = ""
+            if not access:
+                _push_log("[invite] token exchange missing access")
+                return _invite_page("Could not install", "Discord did not return a login. Try again.", ok=False, retry=retry)
+            me = await http.get(f"{DISCORD_API}/users/@me", headers={"Authorization": f"Bearer {access}"})
+            if me.status_code >= 400:
+                _push_log(f"[invite] user lookup {me.status_code}")
+                return _invite_page("Could not install", "Discord did not return the account. Try again.", ok=False, retry=retry)
+            try:
+                user = me.json() or {}
+            except Exception:
+                user = {}
+            uid = str(user.get("id") or "")
+            if not uid.isdigit():
+                return _invite_page("Could not install", "Discord did not return the account. Try again.", ok=False, retry=retry)
+            added = await http.put(
+                f"{DISCORD_API}/guilds/{HOME_GUILD_ID}/members/{uid}",
+                json={"access_token": access},
+                headers={"Authorization": f"Bot {token}", "Content-Type": "application/json"},
+            )
+            if added.status_code not in (201, 204):
+                _push_log(f"[invite] join {added.status_code}")
+                return _invite_page(
+                    "Could not add you",
+                    "The bot could not add you to the server. It has to already be in that server with Create Instant Invite.",
+                    ok=False,
+                    retry=retry,
+                )
+            avatar = await _invite_avatar(http, token)
+    except Exception as exc:
+        _push_log(f"[invite] failed {type(exc).__name__}")
+        return _invite_page("Could not install", "Something went wrong before the bot could add you. Try again.", ok=False, retry=retry)
+    return _invite_page(
+        "You're in",
+        "You've been added to Daddy Daddy | Raid Bots and the bot is installed!",
+        ok=True,
+        avatar=avatar,
+        join_url=JOIN_INVITE_URL,
+    )
 
 
 @app.on_event("startup")

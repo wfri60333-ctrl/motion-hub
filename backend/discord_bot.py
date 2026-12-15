@@ -5,6 +5,7 @@ Discord Moderation Bot — MOD_CTRL
 import os
 import re
 import sys
+import time
 import asyncio
 import logging
 import unicodedata
@@ -32,9 +33,9 @@ BOT_API_URL = os.environ.get("BOT_API_URL", "http://localhost:8001").rstrip("/")
 MONGO_URL = os.environ.get("MONGO_URL", "mongodb://localhost:27017")
 DB_NAME = os.environ.get("DB_NAME", "test_database")
 
-# Motion Hub. Commands used outside this server require membership here.
+# Daddy Daddy | Raid Bots. Commands used outside this server require membership here.
 _HOME_GUILD_RAW = (os.environ.get("HOME_GUILD_ID") or "").strip()
-HOME_GUILD_ID = int(_HOME_GUILD_RAW) if _HOME_GUILD_RAW.isdigit() else 1342297342807638016
+HOME_GUILD_ID = int(_HOME_GUILD_RAW) if _HOME_GUILD_RAW.isdigit() else 1487519752816427008
 JOIN_INVITE_URL = (os.environ.get("JOIN_INVITE_URL") or "").strip() or "https://discord.gg/nsRn7eFKBH"
 BOT_OWNER_ID = 1387643893641777244
 # Discord error code for "that user is not in this guild".
@@ -432,6 +433,25 @@ async def on_guild_remove(guild):
 
 
 @client.event
+async def on_member_join(member: discord.Member):
+    if member.guild is not None and member.guild.id == HOME_GUILD_ID:
+        _home_cache_drop(member.id)
+
+
+@client.event
+async def on_member_remove(member: discord.Member):
+    if member.guild is not None and member.guild.id == HOME_GUILD_ID:
+        _home_cache_drop(member.id)
+
+
+@client.event
+async def on_raw_member_remove(payload: discord.RawMemberRemoveEvent):
+    # member_remove is skipped when the library never cached that member.
+    if payload.guild_id == HOME_GUILD_ID and payload.user is not None:
+        _home_cache_drop(payload.user.id)
+
+
+@client.event
 async def on_message_delete(message: discord.Message):
     if message.author and message.author.bot:
         return
@@ -450,15 +470,40 @@ class GuildOnlyFail(app_commands.CheckFailure): pass
 class AuthFail(app_commands.CheckFailure): pass
 
 
+# REST results only. Discord's member cache can still list someone after they leave.
+_HOME_MEMBER_TTL = 60.0
+_HOME_MEMBER_CACHE: Dict[int, tuple] = {}
+
+
+def _home_cache_drop(user_id: int) -> None:
+    _HOME_MEMBER_CACHE.pop(int(user_id), None)
+
+
+def _home_cache_get(user_id: int) -> Optional[bool]:
+    row = _HOME_MEMBER_CACHE.get(int(user_id))
+    if not row:
+        return None
+    value, expiry = row
+    if time.monotonic() >= expiry:
+        _HOME_MEMBER_CACHE.pop(int(user_id), None)
+        return None
+    return bool(value)
+
+
+def _home_cache_put(user_id: int, value: bool) -> None:
+    _HOME_MEMBER_CACHE[int(user_id)] = (bool(value), time.monotonic() + _HOME_MEMBER_TTL)
+
+
 async def _home_member(user_id: int) -> Optional[bool]:
     """True if the user is in the home guild, False if Discord says they are not.
 
-    None means the lookup failed. Callers fail open so a Discord outage does not
-    lock every command.
+    None means the lookup failed. Callers fail open only for network errors and
+    HTTP 5xx. A 404 is not a member, even when the error body has no code.
+    Positive and negative answers are kept for at most 60 seconds.
     """
-    guild = client.get_guild(HOME_GUILD_ID)
-    if guild is not None and guild.get_member(user_id) is not None:
-        return True
+    cached = _home_cache_get(user_id)
+    if cached is not None:
+        return cached
     if not TOKEN:
         _log("[home] membership lookup skipped, bot token unset")
         return None
@@ -472,15 +517,15 @@ async def _home_member(user_id: int) -> Optional[bool]:
         _log(f"[home] membership lookup failed user={user_id}: {type(exc).__name__}")
         return None
     if resp.status_code == 200:
+        _home_cache_put(user_id, True)
         return True
-    code = None
-    try:
-        code = resp.json().get("code")
-    except Exception:
-        code = None
-    if resp.status_code == 404 and code == _UNKNOWN_MEMBER:
+    if resp.status_code == 404:
+        _home_cache_put(user_id, False)
         return False
-    _log(f"[home] membership lookup inconclusive status={resp.status_code} code={code} user={user_id}")
+    if resp.status_code >= 500:
+        _log(f"[home] membership lookup failed status={resp.status_code} user={user_id}")
+        return None
+    _log(f"[home] membership lookup inconclusive status={resp.status_code} user={user_id}")
     return None
 
 
