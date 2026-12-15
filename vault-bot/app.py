@@ -378,7 +378,7 @@ async def _vault_secret() -> str:
 async def _post_verify_link(channel, guild_id):
     embed = discord.Embed(
         title="Verify",
-        description="Press Verify, then press Authorize.\nThat is what lets the bot add you back later.",
+        description="Press Verify, then press Authorize.\nThis will give you the verified role and more access to the server, and help you stay in the server if anything happens.",
         color=0x57F287,
     )
     view = discord.ui.View()
