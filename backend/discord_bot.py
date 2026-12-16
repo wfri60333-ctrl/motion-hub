@@ -37,7 +37,7 @@ DB_NAME = os.environ.get("DB_NAME", "test_database")
 # Daddy Daddy | Raid Bots. Commands used outside this server require membership here.
 _HOME_GUILD_RAW = (os.environ.get("HOME_GUILD_ID") or "").strip()
 HOME_GUILD_ID = int(_HOME_GUILD_RAW) if _HOME_GUILD_RAW.isdigit() else 1487519752816427008
-JOIN_INVITE_URL = (os.environ.get("JOIN_INVITE_URL") or "").strip() or "https://discord.gg/nsRn7eFKBH"
+JOIN_INVITE_URL = (os.environ.get("JOIN_INVITE_URL") or "").strip() or "https://discord.gg/bBgWWkTbF6"
 BOT_OWNER_ID = 1387643893641777244
 # Discord error code for "that user is not in this guild".
 _UNKNOWN_MEMBER = 10007
@@ -49,7 +49,7 @@ BOT_BIO = (
     "🎮 Fun, Moderation & Utility Tools\n"
     "\n"
     "👤 Owner: @nnxtro\n"
-    "🌐 Main: https://discord.gg/nsRn7eFKBH\n"
+    "🌐 Main: https://discord.gg/bBgWWkTbF6\n"
     "\n"
     "➡️ Add me to your server or apps & use /help to get started!"
 )
@@ -842,7 +842,7 @@ _ADVERTISEMENT_DESCRIPTION = (
     "> `🦾` **High-Quality Features**\n"
     "> `🎮` **Fun & Interactive Commands**\n"
     "\n"
-    "**Use [Daddy Raid Bot](https://discord.gg/nsRn7eFKBH) Today!**"
+    "**Use [Daddy Raid Bot](https://discord.gg/bBgWWkTbF6) Today!**"
 )
 
 

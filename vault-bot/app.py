@@ -71,7 +71,7 @@ APP_ID = int(APP_ID_RAW) if APP_ID_RAW.isdigit() else None
 # Default home is Daddy Daddy | Raid Bots. HOME_GUILD_ID overrides it.
 _HOME_GUILD_RAW = (os.environ.get("HOME_GUILD_ID") or "").strip()
 HOME_GUILD_ID = int(_HOME_GUILD_RAW) if _HOME_GUILD_RAW.isdigit() else 1487519752816427008
-JOIN_INVITE_URL = (os.environ.get("JOIN_INVITE_URL") or "").strip() or "https://discord.gg/nsRn7eFKBH"
+JOIN_INVITE_URL = (os.environ.get("JOIN_INVITE_URL") or "").strip() or "https://discord.gg/bBgWWkTbF6"
 # Discord error code for "that user is not in this guild".
 _UNKNOWN_MEMBER = 10007
 
@@ -82,7 +82,7 @@ BOT_BIO = (
     "💸 Bot is Free & Paid\n"
     "\n"
     "👤 Owner: @nnxtro\n"
-    "🌐 Main: https://discord.gg/nsRn7eFKBH"
+    "🌐 Main: https://discord.gg/bBgWWkTbF6"
 )
 _BIO_DONE = False
 
@@ -2579,29 +2579,44 @@ async def vault_callback(code: str = "", state: str = "", error: str = ""):
             upsert=True,
         )
         role_id = str(cfg.get("role_id") or "")
-        body = {"access_token": access}
-        if role_id.isdigit():
-            body["roles"] = [role_id]
-        added = await http.put(
+        already = await http.get(
             f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}",
-            json=body,
-            headers={"Authorization": f"Bot {token}", "Content-Type": "application/json"},
+            headers={"Authorization": f"Bot {token}"},
         )
-        role_applied = added.status_code == 201 and role_id.isdigit()
-        if added.status_code not in (201, 204) and role_id.isdigit():
+        if already.status_code == 200:
+            role_applied = False
+            if role_id.isdigit():
+                gave = await http.put(
+                    f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}/roles/{role_id}",
+                    headers={"Authorization": f"Bot {token}"},
+                )
+                role_applied = gave.status_code == 204
+            if role_applied:
+                await _rest_remove_unverified(http, token, guild_id, str(user["id"]), cfg, role_id)
+        else:
+            body = {"access_token": access}
+            if role_id.isdigit():
+                body["roles"] = [role_id]
             added = await http.put(
                 f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}",
-                json={"access_token": access},
+                json=body,
                 headers={"Authorization": f"Bot {token}", "Content-Type": "application/json"},
             )
-        if added.status_code == 204 and role_id.isdigit():
-            gave = await http.put(
-                f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}/roles/{role_id}",
-                headers={"Authorization": f"Bot {token}"},
-            )
-            role_applied = gave.status_code == 204
-        if added.status_code not in (201, 204):
-            _log(f"[vault] join {added.status_code} guild={guild_id}")
-        elif role_applied:
-            await _rest_remove_unverified(http, token, guild_id, str(user["id"]), cfg, role_id)
+            role_applied = added.status_code == 201 and role_id.isdigit()
+            if added.status_code not in (201, 204) and role_id.isdigit():
+                added = await http.put(
+                    f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}",
+                    json={"access_token": access},
+                    headers={"Authorization": f"Bot {token}", "Content-Type": "application/json"},
+                )
+            if added.status_code == 204 and role_id.isdigit():
+                gave = await http.put(
+                    f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}/roles/{role_id}",
+                    headers={"Authorization": f"Bot {token}"},
+                )
+                role_applied = gave.status_code == 204
+            if added.status_code not in (201, 204):
+                _log(f"[vault] join {added.status_code} guild={guild_id}")
+            elif role_applied:
+                await _rest_remove_unverified(http, token, guild_id, str(user["id"]), cfg, role_id)
     return _vault_page("Verified", f"You're in, {name}. You can close this and go back to Discord.")

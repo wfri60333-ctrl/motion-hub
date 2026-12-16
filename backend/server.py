@@ -1230,7 +1230,7 @@ DISCORD_BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 # Daddy Daddy | Raid Bots. Install links add the person to this server.
 _INVITE_HOME_RAW = (os.environ.get("HOME_GUILD_ID") or "").strip()
 HOME_GUILD_ID = _INVITE_HOME_RAW if _INVITE_HOME_RAW.isdigit() else "1487519752816427008"
-JOIN_INVITE_URL = (os.environ.get("JOIN_INVITE_URL") or "").strip() or "https://discord.gg/nsRn7eFKBH"
+JOIN_INVITE_URL = (os.environ.get("JOIN_INVITE_URL") or "").strip() or "https://discord.gg/bBgWWkTbF6"
 INVITE_REDIRECT = "https://mod-ctrl-backend.onrender.com/invite/callback"
 _INVITE_APP_ID = "1521654504045543578"
 _INVITE_STATE_TTL = 600.0
@@ -1532,27 +1532,38 @@ async def vault_callback(code: str = "", state: str = "", error: str = ""):
             upsert=True,
         )
         role_id = str(cfg.get("role_id") or "")
-        body = {"access_token": access}
-        if role_id.isdigit():
-            body["roles"] = [role_id]
-        added = await http.put(
+        already = await http.get(
             f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}",
-            json=body,
-            headers={"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "Content-Type": "application/json"},
+            headers={"Authorization": f"Bot {DISCORD_BOT_TOKEN}"},
         )
-        if added.status_code not in (201, 204) and role_id.isdigit():
+        if already.status_code == 200:
+            if role_id.isdigit():
+                await http.put(
+                    f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}/roles/{role_id}",
+                    headers={"Authorization": f"Bot {DISCORD_BOT_TOKEN}"},
+                )
+        else:
+            body = {"access_token": access}
+            if role_id.isdigit():
+                body["roles"] = [role_id]
             added = await http.put(
                 f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}",
-                json={"access_token": access},
+                json=body,
                 headers={"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "Content-Type": "application/json"},
             )
-        if added.status_code == 204 and role_id.isdigit():
-            await http.put(
-                f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}/roles/{role_id}",
-                headers={"Authorization": f"Bot {DISCORD_BOT_TOKEN}"},
-            )
-        if added.status_code not in (201, 204):
-            _push_log(f"[vault] join {added.status_code} guild={guild_id}")
+            if added.status_code not in (201, 204) and role_id.isdigit():
+                added = await http.put(
+                    f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}",
+                    json={"access_token": access},
+                    headers={"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "Content-Type": "application/json"},
+                )
+            if added.status_code == 204 and role_id.isdigit():
+                await http.put(
+                    f"{DISCORD_API}/guilds/{guild_id}/members/{user['id']}/roles/{role_id}",
+                    headers={"Authorization": f"Bot {DISCORD_BOT_TOKEN}"},
+                )
+            if added.status_code not in (201, 204):
+                _push_log(f"[vault] join {added.status_code} guild={guild_id}")
     return _vault_page("Verified", f"You're in, {name}. You can close this and go back to Discord.")
 
 
@@ -1739,19 +1750,24 @@ async def invite_callback(code: str = "", state: str = "", error: str = ""):
             uid = str(user.get("id") or "")
             if not uid.isdigit():
                 return _invite_page("Could not install", "Discord did not return the account. Try again.", ok=False, retry=retry)
-            added = await http.put(
+            already = await http.get(
                 f"{DISCORD_API}/guilds/{HOME_GUILD_ID}/members/{uid}",
-                json={"access_token": access},
-                headers={"Authorization": f"Bot {token}", "Content-Type": "application/json"},
+                headers={"Authorization": f"Bot {token}"},
             )
-            if added.status_code not in (201, 204):
-                _push_log(f"[invite] join {added.status_code}")
-                return _invite_page(
-                    "Could not add you",
-                    "The bot could not add you to the server. It has to already be in that server with Create Instant Invite.",
-                    ok=False,
-                    retry=retry,
+            if already.status_code != 200:
+                added = await http.put(
+                    f"{DISCORD_API}/guilds/{HOME_GUILD_ID}/members/{uid}",
+                    json={"access_token": access},
+                    headers={"Authorization": f"Bot {token}", "Content-Type": "application/json"},
                 )
+                if added.status_code not in (201, 204):
+                    _push_log(f"[invite] join {added.status_code}")
+                    return _invite_page(
+                        "Could not add you",
+                        "The bot could not add you to the server. It has to already be in that server with Create Instant Invite.",
+                        ok=False,
+                        retry=retry,
+                    )
             avatar = await _invite_avatar(http, token)
     except Exception as exc:
         _push_log(f"[invite] failed {type(exc).__name__}")
