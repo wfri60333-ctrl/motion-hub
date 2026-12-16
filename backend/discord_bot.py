@@ -13,6 +13,7 @@ import unicodedata
 from datetime import datetime, timezone
 from typing import List, Optional, Dict
 
+import aiohttp
 import discord
 from discord import app_commands
 import httpx
@@ -627,9 +628,8 @@ def needs_auth():
     return app_commands.check(predicate)
 
 
-_BOT_LOG_CHANNEL_ID: Optional[int] = None
-_CMD_LOG_QUEUE: Optional[asyncio.Queue] = None
-_CMD_LOG_STARTED = False
+_CMDLOG_DEFAULT = "https://daddy-vault-bot.onrender.com/internal/cmdlog"
+_CMDLOG_SESSION: Optional[aiohttp.ClientSession] = None
 _SECRET_OPTION = ("token", "secret", "password", "passwd", "api_key", "apikey", "authorization")
 _TOKEN_TEXT = re.compile(
     r"(?:bot\s+)?[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{20,}",
@@ -670,118 +670,68 @@ def _log_options(options, prefix: str = "") -> List[str]:
     return lines
 
 
-def _command_log_embed(interaction: discord.Interaction, *, ok: bool, error=None, command=None) -> discord.Embed:
+def _command_log_payload(interaction: discord.Interaction, *, ok: bool, error=None, command=None) -> dict:
     user = interaction.user
     if command is not None and getattr(command, "qualified_name", None):
         command_name = str(command.qualified_name)
     else:
         command_name = _command_label(interaction)
     data = interaction.data if isinstance(interaction.data, dict) else {}
-    options = _log_options(data.get("options"))
-    option_text = "\n".join(options) if options else "none"
-    if len(option_text) > 1000:
-        option_text = option_text[:1000] + "…"
+    options = "\n".join(_log_options(data.get("options")))
+    if len(options) > 1000:
+        options = options[:1000] + "…"
     guild = interaction.guild
-    if guild is None:
-        where = "DM / user app"
-    else:
-        where = f"{guild.name} (`{guild.id}`)"
     channel = interaction.channel
-    channel_name = getattr(channel, "name", None) or "unknown"
-    channel_id = getattr(channel, "id", None) or interaction.channel_id or "?"
-    if ok:
-        result = "Succeeded"
-        color = 0x34C759
-    else:
-        detail = type(error).__name__ if error is not None else "error"
-        result = f"Errored ({detail})"
-        color = 0xED4245
-    embed = discord.Embed(title="Slash command", color=color, timestamp=datetime.now(timezone.utc))
-    embed.add_field(
-        name="User",
-        value=f"{user} (`{user.id}`) {user.mention}",
-        inline=False,
-    )
-    embed.add_field(name="Command", value=f"/{command_name}"[:1024], inline=False)
-    embed.add_field(name="Options", value=option_text, inline=False)
-    embed.add_field(name="Server", value=where[:1024], inline=False)
-    embed.add_field(name="Channel", value=f"{channel_name} (`{channel_id}`)"[:1024], inline=False)
-    embed.add_field(name="Result", value=result, inline=False)
-    return embed
+    err = None
+    if not ok and error is not None:
+        err = f"{type(error).__name__}: {error}"
+        if _TOKEN_TEXT.search(err):
+            err = type(error).__name__
+        if len(err) > 200:
+            err = err[:200] + "…"
+    channel_id = getattr(channel, "id", None) or interaction.channel_id
+    return {
+        "user_id": str(user.id) if user is not None else None,
+        "user_tag": str(user) if user is not None else None,
+        "command": command_name,
+        "options": options,
+        "guild_id": str(guild.id) if guild is not None else None,
+        "guild_name": guild.name if guild is not None else None,
+        "channel_id": str(channel_id) if channel_id else None,
+        "channel_name": getattr(channel, "name", None),
+        "ok": bool(ok),
+        "error": err,
+        "ts": datetime.now(timezone.utc).isoformat(),
+    }
 
 
-def _bot_logs_channel() -> Optional[discord.TextChannel]:
-    global _BOT_LOG_CHANNEL_ID
-    guild = client.get_guild(HOME_GUILD_ID)
-    if guild is None:
-        _log("[cmdlog] home guild unavailable")
-        return None
-    if _BOT_LOG_CHANNEL_ID:
-        cached = guild.get_channel(_BOT_LOG_CHANNEL_ID)
-        if isinstance(cached, discord.TextChannel) and "bot-logs" in (cached.name or "").lower():
-            return cached
-        _BOT_LOG_CHANNEL_ID = None
-    for channel in guild.text_channels:
-        if "bot-logs" in (channel.name or "").lower():
-            _BOT_LOG_CHANNEL_ID = channel.id
-            return channel
-    _log("[cmdlog] bot-logs channel not found")
-    return None
-
-
-async def _deliver_command_log(embed: discord.Embed) -> None:
-    channel = _bot_logs_channel()
-    if channel is None:
+async def _post_command_log(payload: dict) -> None:
+    secret = (os.environ.get("BOTSTATS_SHARED_SECRET") or "").strip()
+    if not secret:
         return
-    mentions = discord.AllowedMentions.none()
+    url = (os.environ.get("CMDLOG_URL") or _CMDLOG_DEFAULT).strip()
+    if not url:
+        return
+    global _CMDLOG_SESSION
     try:
-        await channel.send(embed=embed, allowed_mentions=mentions)
+        if _CMDLOG_SESSION is None or _CMDLOG_SESSION.closed:
+            _CMDLOG_SESSION = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5))
+        await _CMDLOG_SESSION.post(url, json=payload, headers={"X-Stats-Key": secret})
+    except Exception:
         return
-    except discord.Forbidden:
-        _log("[cmdlog] missing permission")
-        return
-    except discord.HTTPException as exc:
-        if getattr(exc, "status", None) != 429:
-            _log(f"[cmdlog] send failed: {type(exc).__name__}")
-            return
-        _log("[cmdlog] rate limited, retrying once")
-        await asyncio.sleep(1.6)
-    except Exception as exc:
-        _log(f"[cmdlog] send failed: {type(exc).__name__}")
-        return
-    try:
-        await channel.send(embed=embed, allowed_mentions=mentions)
-    except Exception as exc:
-        _log(f"[cmdlog] send failed: {type(exc).__name__}")
-
-
-async def _command_log_worker() -> None:
-    while True:
-        embed = await _CMD_LOG_QUEUE.get()
-        try:
-            await _deliver_command_log(embed)
-        except Exception as exc:
-            _log(f"[cmdlog] {type(exc).__name__}")
-        await asyncio.sleep(0.6)
 
 
 def _schedule_command_log(interaction: discord.Interaction, *, ok: bool, error=None, command=None) -> None:
-    global _CMD_LOG_QUEUE, _CMD_LOG_STARTED
     try:
         if interaction.type is discord.InteractionType.autocomplete:
             return
         data = interaction.data if isinstance(interaction.data, dict) else {}
         if data.get("type") not in (None, 1):
             return
-        embed = _command_log_embed(interaction, ok=ok, error=error, command=command)
-        if _CMD_LOG_QUEUE is None:
-            _CMD_LOG_QUEUE = asyncio.Queue()
-        if not _CMD_LOG_STARTED:
-            _CMD_LOG_STARTED = True
-            asyncio.create_task(_command_log_worker())
-        asyncio.create_task(_CMD_LOG_QUEUE.put(embed))
-    except Exception as exc:
-        _log(f"[cmdlog] schedule failed: {type(exc).__name__}")
+        payload = _command_log_payload(interaction, ok=ok, error=error, command=command)
+        asyncio.create_task(_post_command_log(payload))
+    except Exception:
+        return
 
 
 @tree.error
