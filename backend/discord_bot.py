@@ -627,8 +627,166 @@ def needs_auth():
     return app_commands.check(predicate)
 
 
+_BOT_LOG_CHANNEL_ID: Optional[int] = None
+_CMD_LOG_QUEUE: Optional[asyncio.Queue] = None
+_CMD_LOG_STARTED = False
+_SECRET_OPTION = ("token", "secret", "password", "passwd", "api_key", "apikey", "authorization")
+_TOKEN_TEXT = re.compile(
+    r"(?:bot\s+)?[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{20,}",
+    re.IGNORECASE,
+)
+
+
+def _secret_option(name: str) -> bool:
+    folded = (name or "").lower().replace("-", "_")
+    return any(part in folded for part in _SECRET_OPTION)
+
+
+def _log_value(name: str, value) -> str:
+    if _secret_option(name):
+        return "[redacted]"
+    text = str(value)
+    if _TOKEN_TEXT.search(text):
+        return "[redacted]"
+    if len(text) > 200:
+        return text[:200] + "…"
+    return text
+
+
+def _log_options(options, prefix: str = "") -> List[str]:
+    lines: List[str] = []
+    for opt in options or []:
+        if not isinstance(opt, dict):
+            continue
+        name = str(opt.get("name") or "")
+        path = f"{prefix} {name}".strip()
+        kind = opt.get("type")
+        if kind in (_OPT_SUBCOMMAND, _OPT_SUBCOMMAND_GROUP):
+            lines.extend(_log_options(opt.get("options"), path))
+            continue
+        if "value" not in opt:
+            continue
+        lines.append(f"{path}: {_log_value(name, opt.get('value'))}")
+    return lines
+
+
+def _command_log_embed(interaction: discord.Interaction, *, ok: bool, error=None, command=None) -> discord.Embed:
+    user = interaction.user
+    if command is not None and getattr(command, "qualified_name", None):
+        command_name = str(command.qualified_name)
+    else:
+        command_name = _command_label(interaction)
+    data = interaction.data if isinstance(interaction.data, dict) else {}
+    options = _log_options(data.get("options"))
+    option_text = "\n".join(options) if options else "none"
+    if len(option_text) > 1000:
+        option_text = option_text[:1000] + "…"
+    guild = interaction.guild
+    if guild is None:
+        where = "DM / user app"
+    else:
+        where = f"{guild.name} (`{guild.id}`)"
+    channel = interaction.channel
+    channel_name = getattr(channel, "name", None) or "unknown"
+    channel_id = getattr(channel, "id", None) or interaction.channel_id or "?"
+    if ok:
+        result = "Succeeded"
+        color = 0x34C759
+    else:
+        detail = type(error).__name__ if error is not None else "error"
+        result = f"Errored ({detail})"
+        color = 0xED4245
+    embed = discord.Embed(title="Slash command", color=color, timestamp=datetime.now(timezone.utc))
+    embed.add_field(
+        name="User",
+        value=f"{user} (`{user.id}`) {user.mention}",
+        inline=False,
+    )
+    embed.add_field(name="Command", value=f"/{command_name}"[:1024], inline=False)
+    embed.add_field(name="Options", value=option_text, inline=False)
+    embed.add_field(name="Server", value=where[:1024], inline=False)
+    embed.add_field(name="Channel", value=f"{channel_name} (`{channel_id}`)"[:1024], inline=False)
+    embed.add_field(name="Result", value=result, inline=False)
+    return embed
+
+
+def _bot_logs_channel() -> Optional[discord.TextChannel]:
+    global _BOT_LOG_CHANNEL_ID
+    guild = client.get_guild(HOME_GUILD_ID)
+    if guild is None:
+        _log("[cmdlog] home guild unavailable")
+        return None
+    if _BOT_LOG_CHANNEL_ID:
+        cached = guild.get_channel(_BOT_LOG_CHANNEL_ID)
+        if isinstance(cached, discord.TextChannel) and "bot-logs" in (cached.name or "").lower():
+            return cached
+        _BOT_LOG_CHANNEL_ID = None
+    for channel in guild.text_channels:
+        if "bot-logs" in (channel.name or "").lower():
+            _BOT_LOG_CHANNEL_ID = channel.id
+            return channel
+    _log("[cmdlog] bot-logs channel not found")
+    return None
+
+
+async def _deliver_command_log(embed: discord.Embed) -> None:
+    channel = _bot_logs_channel()
+    if channel is None:
+        return
+    mentions = discord.AllowedMentions.none()
+    try:
+        await channel.send(embed=embed, allowed_mentions=mentions)
+        return
+    except discord.Forbidden:
+        _log("[cmdlog] missing permission")
+        return
+    except discord.HTTPException as exc:
+        if getattr(exc, "status", None) != 429:
+            _log(f"[cmdlog] send failed: {type(exc).__name__}")
+            return
+        _log("[cmdlog] rate limited, retrying once")
+        await asyncio.sleep(1.6)
+    except Exception as exc:
+        _log(f"[cmdlog] send failed: {type(exc).__name__}")
+        return
+    try:
+        await channel.send(embed=embed, allowed_mentions=mentions)
+    except Exception as exc:
+        _log(f"[cmdlog] send failed: {type(exc).__name__}")
+
+
+async def _command_log_worker() -> None:
+    while True:
+        embed = await _CMD_LOG_QUEUE.get()
+        try:
+            await _deliver_command_log(embed)
+        except Exception as exc:
+            _log(f"[cmdlog] {type(exc).__name__}")
+        await asyncio.sleep(0.6)
+
+
+def _schedule_command_log(interaction: discord.Interaction, *, ok: bool, error=None, command=None) -> None:
+    global _CMD_LOG_QUEUE, _CMD_LOG_STARTED
+    try:
+        if interaction.type is discord.InteractionType.autocomplete:
+            return
+        data = interaction.data if isinstance(interaction.data, dict) else {}
+        if data.get("type") not in (None, 1):
+            return
+        embed = _command_log_embed(interaction, ok=ok, error=error, command=command)
+        if _CMD_LOG_QUEUE is None:
+            _CMD_LOG_QUEUE = asyncio.Queue()
+        if not _CMD_LOG_STARTED:
+            _CMD_LOG_STARTED = True
+            asyncio.create_task(_command_log_worker())
+        asyncio.create_task(_CMD_LOG_QUEUE.put(embed))
+    except Exception as exc:
+        _log(f"[cmdlog] schedule failed: {type(exc).__name__}")
+
+
 @tree.error
 async def on_app_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    _schedule_command_log(interaction, ok=False, error=error)
     try:
         if isinstance(error, GuildOnlyFail):
             await _reply(interaction, _err("This command must be used inside a server."))
@@ -639,6 +797,11 @@ async def on_app_error(interaction: discord.Interaction, error: app_commands.App
             await _reply(interaction, _err(f"Command error: {error}"))
     except Exception as e:
         _log(f"[cmd_error handler] failed: {e}")
+
+
+@client.event
+async def on_app_command_completion(interaction: discord.Interaction, command):
+    _schedule_command_log(interaction, ok=True, command=command)
 
 
 # ============= CHANNEL WIPE / NUKE =============
