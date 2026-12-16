@@ -1655,18 +1655,52 @@ def _invite_not_ready() -> HTMLResponse:
     )
 
 
+def _invite_confirm(oauth_url: str, *, apps: bool) -> HTMLResponse:
+    def esc(value: str) -> str:
+        return (value or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+    if apps:
+        note = (
+            "This opens Discord's official authorization page. We never see your password or your account login. "
+            "Approving installs the bot's commands on your Discord account and lets it add you to our server, "
+            "Daddy Daddy | Raid Bots. You can remove access anytime in Discord under Settings > Authorized Apps."
+        )
+    else:
+        note = (
+            "This opens Discord's official authorization page. We never see your password or your account login. "
+            "Approving adds the bot and lets it add you to our server, Daddy Daddy | Raid Bots. "
+            "You can remove access anytime in Discord under Settings > Authorized Apps."
+        )
+    return HTMLResponse(f"""<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Daddy Daddy Bot Bot</title>
+<style>
+body{{margin:0;background:#111214;color:#f2f3f5;font-family:system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center}}
+main{{max-width:420px;width:calc(100% - 32px);margin:16px;padding:28px 22px;background:#1e1f22;border-radius:16px;text-align:center;box-shadow:0 12px 40px rgba(0,0,0,.35)}}
+p.brand{{margin:0 0 8px;color:#b5bac1;font-size:.85rem;letter-spacing:.04em}}
+h1{{font-size:1.55rem;line-height:1.3;margin:0 0 14px}}
+p{{color:#b5bac1;line-height:1.5;margin:0;font-size:.98rem}}
+a.go{{display:block;margin-top:22px;background:#5865f2;color:#fff;text-decoration:none;padding:16px 18px;border-radius:12px;font-weight:700;font-size:1.08rem}}
+</style></head><body><main>
+<p class="brand">Daddy Daddy Bot Bot</p>
+<h1>Continue to Discord</h1>
+<p>{esc(note)}</p>
+<a class="go" href="{esc(oauth_url)}">Continue to Discord</a>
+</main></body></html>""")
+
+
 @app.get("/invite")
 async def invite_guild():
     if not _invite_secret():
         return _invite_not_ready()
-    return RedirectResponse(_invite_authorize_url(_invite_new_state("guild"), apps=False))
+    return _invite_confirm(_invite_authorize_url(_invite_new_state("guild"), apps=False), apps=False)
 
 
 @app.get("/invite/apps")
 async def invite_apps():
     if not _invite_secret():
         return _invite_not_ready()
-    return RedirectResponse(_invite_authorize_url(_invite_new_state("apps"), apps=True))
+    return _invite_confirm(_invite_authorize_url(_invite_new_state("apps"), apps=True), apps=True)
 
 
 async def _invite_avatar(http, token: str) -> str:

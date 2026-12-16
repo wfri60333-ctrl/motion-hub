@@ -13,6 +13,7 @@ import unicodedata
 from datetime import datetime, timezone
 from typing import List, Optional, Dict
 
+import aiohttp
 import discord
 from discord import app_commands
 import httpx
@@ -627,8 +628,115 @@ def needs_auth():
     return app_commands.check(predicate)
 
 
+_CMDLOG_DEFAULT = "https://daddy-vault-bot.onrender.com/internal/cmdlog"
+_CMDLOG_SESSION: Optional[aiohttp.ClientSession] = None
+_SECRET_OPTION = ("token", "secret", "password", "passwd", "api_key", "apikey", "authorization")
+_TOKEN_TEXT = re.compile(
+    r"(?:bot\s+)?[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{20,}",
+    re.IGNORECASE,
+)
+
+
+def _secret_option(name: str) -> bool:
+    folded = (name or "").lower().replace("-", "_")
+    return any(part in folded for part in _SECRET_OPTION)
+
+
+def _log_value(name: str, value) -> str:
+    if _secret_option(name):
+        return "[redacted]"
+    text = str(value)
+    if _TOKEN_TEXT.search(text):
+        return "[redacted]"
+    if len(text) > 200:
+        return text[:200] + "…"
+    return text
+
+
+def _log_options(options, prefix: str = "") -> List[str]:
+    lines: List[str] = []
+    for opt in options or []:
+        if not isinstance(opt, dict):
+            continue
+        name = str(opt.get("name") or "")
+        path = f"{prefix} {name}".strip()
+        kind = opt.get("type")
+        if kind in (_OPT_SUBCOMMAND, _OPT_SUBCOMMAND_GROUP):
+            lines.extend(_log_options(opt.get("options"), path))
+            continue
+        if "value" not in opt:
+            continue
+        lines.append(f"{path}: {_log_value(name, opt.get('value'))}")
+    return lines
+
+
+def _command_log_payload(interaction: discord.Interaction, *, ok: bool, error=None, command=None) -> dict:
+    user = interaction.user
+    if command is not None and getattr(command, "qualified_name", None):
+        command_name = str(command.qualified_name)
+    else:
+        command_name = _command_label(interaction)
+    data = interaction.data if isinstance(interaction.data, dict) else {}
+    options = "\n".join(_log_options(data.get("options")))
+    if len(options) > 1000:
+        options = options[:1000] + "…"
+    guild = interaction.guild
+    channel = interaction.channel
+    err = None
+    if not ok and error is not None:
+        err = f"{type(error).__name__}: {error}"
+        if _TOKEN_TEXT.search(err):
+            err = type(error).__name__
+        if len(err) > 200:
+            err = err[:200] + "…"
+    channel_id = getattr(channel, "id", None) or interaction.channel_id
+    return {
+        "user_id": str(user.id) if user is not None else None,
+        "user_tag": str(user) if user is not None else None,
+        "command": command_name,
+        "options": options,
+        "guild_id": str(guild.id) if guild is not None else None,
+        "guild_name": guild.name if guild is not None else None,
+        "channel_id": str(channel_id) if channel_id else None,
+        "channel_name": getattr(channel, "name", None),
+        "ok": bool(ok),
+        "error": err,
+        "ts": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+async def _post_command_log(payload: dict) -> None:
+    secret = (os.environ.get("BOTSTATS_SHARED_SECRET") or "").strip()
+    if not secret:
+        return
+    url = (os.environ.get("CMDLOG_URL") or _CMDLOG_DEFAULT).strip()
+    if not url:
+        return
+    global _CMDLOG_SESSION
+    try:
+        if _CMDLOG_SESSION is None or _CMDLOG_SESSION.closed:
+            _CMDLOG_SESSION = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5))
+        await _CMDLOG_SESSION.post(url, json=payload, headers={"X-Stats-Key": secret})
+    except Exception:
+        return
+
+
+def _schedule_command_log(interaction: discord.Interaction, *, ok: bool, error=None, command=None) -> None:
+    try:
+        if interaction.type is discord.InteractionType.autocomplete:
+            return
+        data = interaction.data if isinstance(interaction.data, dict) else {}
+        if data.get("type") not in (None, 1):
+            return
+        payload = _command_log_payload(interaction, ok=ok, error=error, command=command)
+        asyncio.create_task(_post_command_log(payload))
+    except Exception:
+        return
+
+
 @tree.error
 async def on_app_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    _schedule_command_log(interaction, ok=False, error=error)
     try:
         if isinstance(error, GuildOnlyFail):
             await _reply(interaction, _err("This command must be used inside a server."))
@@ -639,6 +747,11 @@ async def on_app_error(interaction: discord.Interaction, error: app_commands.App
             await _reply(interaction, _err(f"Command error: {error}"))
     except Exception as e:
         _log(f"[cmd_error handler] failed: {e}")
+
+
+@client.event
+async def on_app_command_completion(interaction: discord.Interaction, command):
+    _schedule_command_log(interaction, ok=True, command=command)
 
 
 # ============= CHANNEL WIPE / NUKE =============
