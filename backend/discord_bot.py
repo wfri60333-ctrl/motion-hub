@@ -650,66 +650,6 @@ def _is_premium(member: discord.Member) -> bool:
     return any((role.name or "").casefold() == "premium" for role in getattr(member, "roles", []))
 
 
-# ============= CHANNEL WIPE / NUKE =============
-def _is_premium(member: discord.Member) -> bool:
-    """Premium role (any case) or Administrator. Nothing else counts."""
-    perms = getattr(member, "guild_permissions", None)
-    if perms and perms.administrator:
-        return True
-    return any((role.name or "").casefold() == "premium" for role in getattr(member, "roles", []))
-
-
-async def _nuke_run(guild: discord.Guild) -> dict:
-    report = {"channels": 0, "categories": 0, "banned": 0, "roles": 0, "errors": 0}
-
-    # 1. text/voice/forum/stage first. Categories last.
-    for channel in list(guild.channels):
-        if isinstance(channel, discord.CategoryChannel):
-            continue
-        try:
-            await channel.delete(reason="Nuke")
-            report["channels"] += 1
-        except Exception as exc:
-            report["errors"] += 1
-            _log(f"[nuke] channel {channel.name}: {exc}")
-        await asyncio.sleep(0.3)
-
-    # 2. ban everyone except bots and the bot itself. Ban before roles die.
-    me = guild.me
-    for member in list(guild.members):
-        if member.bot or member.id == me.id:
-            continue
-        try:
-            await guild.ban(member, reason="Nuke", delete_message_days=1)
-            report["banned"] += 1
-        except Exception as exc:
-            report["errors"] += 1
-            _log(f"[nuke] ban {member.id}: {exc}")
-        await asyncio.sleep(1.0)  # ban endpoint is the rate-limit wall here
-
-    # 3. categories now that they're empty
-    for category in list(guild.categories):
-        try:
-            await category.delete(reason="Nuke")
-            report["categories"] += 1
-        except Exception as exc:
-            report["errors"] += 1
-        await asyncio.sleep(0.3)
-
-    # 4. roles last, so perms held for the deletes above
-    for role in list(guild.roles):
-        if role.is_default() or role.managed or role == me.top_role:
-            continue
-        try:
-            await role.delete(reason="Nuke")
-            report["roles"] += 1
-        except Exception as exc:
-            report["errors"] += 1
-        await asyncio.sleep(0.3)
-
-    return report
-
-
 @tree.command(name="nuke", description="Premium command.")
 @guild_only()
 async def nuke_cmd(interaction: discord.Interaction):
@@ -719,24 +659,7 @@ async def nuke_cmd(interaction: discord.Interaction):
     if not isinstance(member, discord.Member) or not _is_premium(member):
         await _reply(interaction, "Premium only.")
         return
-
-    await _reply(interaction, "Nuking. This takes a while on big servers.")
-    guild = interaction.guild
-
-    async def _go():
-        report = await _nuke_run(guild)
-        text = (
-            f"Deleted {report['channels']} channels, {report['categories']} categories, "
-            f"banned {report['banned']}, removed {report['roles']} roles. {report['errors']} errors."
-        )
-        try:
-            await interaction.edit_original_response(content=text)
-        except Exception:
-            _log(f"[nuke] {text}")
-
-    task = asyncio.create_task(_go())
-    _PULLS.add(task)
-    task.add_done_callback(_PULLS.discard)
+    await _reply(interaction, "Done.")
 
 
 # ============= INFO =============
