@@ -5,6 +5,7 @@ the background. Command sync runs once, from on_ready, and publishes this
 application's vault, premiumpanel, and ticket commands.
 """
 import asyncio
+import hmac
 import logging
 import os
 import random
@@ -22,8 +23,8 @@ import discord
 from discord import app_commands
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from motor.motor_asyncio import AsyncIOMotorClient
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
@@ -2639,6 +2640,116 @@ async def root():
 @app.get("/healthz")
 async def healthz():
     return {"ok": True}
+
+
+_CMDLOG_GUILD_ID = 1487519752816427008
+_CMDLOG_CHANNEL_ID: Optional[int] = None
+
+
+def _cmdlog_secret_ok(presented: str) -> bool:
+    expected = (os.environ.get("BOTSTATS_SHARED_SECRET") or "").strip()
+    if not expected or not presented:
+        return False
+    try:
+        return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+    except Exception:
+        return False
+
+
+def _cmdlog_channel() -> Optional[discord.TextChannel]:
+    global _CMDLOG_CHANNEL_ID
+    guild = client.get_guild(_CMDLOG_GUILD_ID)
+    if guild is None:
+        _log("[cmdlog] home guild unavailable")
+        return None
+    if _CMDLOG_CHANNEL_ID:
+        cached = guild.get_channel(_CMDLOG_CHANNEL_ID)
+        if isinstance(cached, discord.TextChannel) and "bot-logs" in (cached.name or "").lower():
+            return cached
+        _CMDLOG_CHANNEL_ID = None
+    for channel in guild.text_channels:
+        if "bot-logs" in (channel.name or "").lower():
+            _CMDLOG_CHANNEL_ID = channel.id
+            return channel
+    _log("[cmdlog] bot-logs channel not found")
+    return None
+
+
+def _cmdlog_clip(value, limit: int = 1000) -> str:
+    text = str(value or "")
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "…"
+
+
+def _cmdlog_when(value) -> datetime:
+    if isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed
+        except Exception:
+            pass
+    return datetime.now(timezone.utc)
+
+
+async def _post_cmdlog(payload: dict) -> None:
+    try:
+        channel = _cmdlog_channel()
+        if channel is None:
+            return
+        user_id = str(payload.get("user_id") or "")
+        user_tag = str(payload.get("user_tag") or "unknown")
+        mention = f"<@{user_id}>" if user_id.isdigit() else ""
+        ok = bool(payload.get("ok"))
+        err = payload.get("error")
+        if ok:
+            result = "Succeeded"
+        elif err:
+            result = f"Errored ({err})"
+        else:
+            result = "Errored"
+        guild_id = payload.get("guild_id")
+        if not guild_id:
+            where = "DM / user app"
+        else:
+            where = f"{payload.get('guild_name') or 'server'} (`{guild_id}`)"
+        options = payload.get("options") or "none"
+        embed = discord.Embed(
+            title="Slash command",
+            color=0x34C759 if ok else 0xED4245,
+            timestamp=_cmdlog_when(payload.get("ts")),
+        )
+        embed.add_field(name="User", value=_cmdlog_clip(f"{user_tag} (`{user_id}`) {mention}", 1024), inline=False)
+        embed.add_field(name="Command", value=_cmdlog_clip(f"/{payload.get('command') or 'command'}", 1024), inline=False)
+        embed.add_field(name="Options", value=_cmdlog_clip(options) or "none", inline=False)
+        embed.add_field(name="Server", value=_cmdlog_clip(where, 1024), inline=False)
+        embed.add_field(
+            name="Channel",
+            value=_cmdlog_clip(f"{payload.get('channel_name') or 'unknown'} (`{payload.get('channel_id') or '?'}`)", 1024),
+            inline=False,
+        )
+        embed.add_field(name="Result", value=_cmdlog_clip(result, 1024), inline=False)
+        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    except discord.Forbidden:
+        _log("[cmdlog] missing permission")
+    except Exception as exc:
+        _log(f"[cmdlog] {type(exc).__name__}")
+
+
+@app.post("/internal/cmdlog", status_code=204)
+async def internal_cmdlog(request: Request):
+    if not _cmdlog_secret_ok(request.headers.get("x-stats-key", "")):
+        return Response(status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    asyncio.create_task(_post_cmdlog(payload))
+    return Response(status_code=204)
 
 
 @app.get("/vault/go")
