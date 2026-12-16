@@ -7,6 +7,7 @@ application's vault, premiumpanel, and ticket commands.
 import asyncio
 import logging
 import os
+import random
 import re
 import secrets
 import time
@@ -91,7 +92,9 @@ db = mongo[DB_NAME]
 
 intents = discord.Intents.default()
 intents.guilds = True
-intents.members = False
+# Server Members Intent must also be ON in the Developer Portal for this
+# application, or join and leave events will not fire.
+intents.members = True
 intents.message_content = False
 
 client = discord.Client(
@@ -1673,7 +1676,7 @@ PREMIUM_PERKS = (
     "Priority support",
 )
 
-_PUBLISHED_COMMANDS = {"vault", "premiumpanel", "ticket", "botstats"}
+_PUBLISHED_COMMANDS = {"vault", "premiumpanel", "ticket", "botstats", "welcome", "leaves"}
 _STATS_OWNER_ID = 1387643893641777244
 _STATS_PAGE = 10
 _MAIN_STATS_URL = "https://mod-ctrl-backend.onrender.com/internal/botstats"
@@ -2280,8 +2283,121 @@ async def botstats_cmd(interaction: discord.Interaction):
     view.message = await interaction.followup.send(embed=view.embed(), view=view, ephemeral=True)
 
 
+_GREET_OWNER_ID = 1387643893641777244
+_WELCOME_LINES = (
+    "{member} just rolled in. Try not to make it weird.",
+    "Look who showed up. {member}, grab a seat before someone takes it.",
+    "{member} joined. The group chat is no longer safe.",
+    "A wild {member} appeared. Nobody panic.",
+    "{member} is here. Hide the good snacks.",
+    "Welcome in, {member}. We saved you a slightly suspicious chair.",
+    "{member} crossed the threshold. The vibes have been notified.",
+    "Make some noise for {member}. Or don't. They can feel the silence.",
+)
+_LEAVE_LINES = (
+    "{member} left. The room got quieter and a little less fun.",
+    "And just like that, {member} dipped.",
+    "{member} has left the building. The building is taking it personally.",
+    "Goodbye {member}. We'll pretend we didn't notice.",
+    "{member} wandered off. Someone check the snack drawer.",
+    "Exit, stage left: {member}.",
+    "{member} logged out of this reality.",
+    "We lost {member}. Send thoughts, or a better invite.",
+)
+
+
+async def _greet_doc(guild_id) -> dict:
+    try:
+        doc = await db.greet_settings.find_one({"guild_id": str(guild_id)}, {"_id": 0})
+    except Exception as exc:
+        _log(f"[greet] settings read failed: {type(exc).__name__}")
+        return {}
+    return doc or {}
+
+
+async def _greet_channel(guild, channel_id):
+    if not str(channel_id or "").isdigit():
+        return None
+    channel = guild.get_channel(int(channel_id))
+    if channel is None or not hasattr(channel, "send"):
+        return None
+    return channel
+
+
+welcome_group = app_commands.Group(name="welcome", description="Turn join greetings on or off.")
+leaves_group = app_commands.Group(name="leaves", description="Turn leave messages on or off.")
+
+
+@welcome_group.command(name="enable", description="Send a welcome when someone joins.")
+@app_commands.describe(channel="The text channel for welcome messages.")
+async def welcome_enable_cmd(interaction: discord.Interaction, channel: discord.TextChannel):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    await db.greet_settings.update_one(
+        {"guild_id": str(interaction.guild.id)},
+        {"$set": {"welcome_enabled": True, "welcome_channel_id": str(channel.id)}},
+        upsert=True,
+    )
+    await interaction.response.send_message(
+        f"Welcome messages are on in {channel.mention}.",
+        ephemeral=True,
+    )
+
+
+@welcome_group.command(name="disable", description="Stop welcome messages.")
+async def welcome_disable_cmd(interaction: discord.Interaction):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    await db.greet_settings.update_one(
+        {"guild_id": str(interaction.guild.id)},
+        {"$set": {"welcome_enabled": False}},
+        upsert=True,
+    )
+    doc = await _greet_doc(interaction.guild.id)
+    channel = await _greet_channel(interaction.guild, doc.get("welcome_channel_id"))
+    where = f" The channel is {channel.mention}." if channel is not None else ""
+    await interaction.response.send_message(f"Welcome messages are off.{where}", ephemeral=True)
+
+
+@leaves_group.command(name="enable", description="Send a message when someone leaves.")
+@app_commands.describe(channel="The text channel for leave messages.")
+async def leaves_enable_cmd(interaction: discord.Interaction, channel: discord.TextChannel):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    await db.greet_settings.update_one(
+        {"guild_id": str(interaction.guild.id)},
+        {"$set": {"leave_enabled": True, "leave_channel_id": str(channel.id)}},
+        upsert=True,
+    )
+    await interaction.response.send_message(
+        f"Leave messages are on in {channel.mention}.",
+        ephemeral=True,
+    )
+
+
+@leaves_group.command(name="disable", description="Stop leave messages.")
+async def leaves_disable_cmd(interaction: discord.Interaction):
+    if interaction.guild is None or not _vault_staff(interaction):
+        await interaction.response.send_message("You need Manage Server.", ephemeral=True)
+        return
+    await db.greet_settings.update_one(
+        {"guild_id": str(interaction.guild.id)},
+        {"$set": {"leave_enabled": False}},
+        upsert=True,
+    )
+    doc = await _greet_doc(interaction.guild.id)
+    channel = await _greet_channel(interaction.guild, doc.get("leave_channel_id"))
+    where = f" The channel is {channel.mention}." if channel is not None else ""
+    await interaction.response.send_message(f"Leave messages are off.{where}", ephemeral=True)
+
+
 tree.add_command(vault_group)
 tree.add_command(ticket_group)
+tree.add_command(welcome_group)
+tree.add_command(leaves_group)
 
 
 async def _sync_commands():
@@ -2401,6 +2517,37 @@ async def on_ready():
         asyncio.create_task(_apply_bot_bio())
     except Exception as exc:
         _log(f"[bio] failed: {type(exc).__name__}")
+
+
+@client.event
+async def on_member_join(member: discord.Member):
+    try:
+        doc = await _greet_doc(member.guild.id)
+        if not doc.get("welcome_enabled"):
+            return
+        channel = await _greet_channel(member.guild, doc.get("welcome_channel_id"))
+        if channel is None:
+            return
+        line = random.choice(_WELCOME_LINES).format(member=member.mention)
+        await channel.send(f"<@{_GREET_OWNER_ID}> {line}")
+    except Exception as exc:
+        _log(f"[welcome] {type(exc).__name__}")
+
+
+@client.event
+async def on_member_remove(member: discord.Member):
+    try:
+        doc = await _greet_doc(member.guild.id)
+        if not doc.get("leave_enabled"):
+            return
+        channel = await _greet_channel(member.guild, doc.get("leave_channel_id"))
+        if channel is None:
+            return
+        who = f"<@{member.id}>"
+        line = random.choice(_LEAVE_LINES).format(member=who)
+        await channel.send(f"<@{_GREET_OWNER_ID}> {line}")
+    except Exception as exc:
+        _log(f"[leave] {type(exc).__name__}")
 
 
 def _vault_page(title: str, body: str, ok: bool = True) -> HTMLResponse:
